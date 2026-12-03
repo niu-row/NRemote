@@ -1,0 +1,170 @@
+Subject: NRemote: HEVC Main 4:4:4 10 D3D11VA backport for FFmpeg n8.1.4
+
+Based on FFmpeg PR 20334, avcodec/dxva2 HEVC RExt, Cameron Gutman:
+https://code.ffmpeg.org/FFmpeg/FFmpeg/pulls/20334
+Narrow backport for the D3D11VA Y410 path on SDK 26100. Preserve the
+original Main/Main10 picture parameter size; reject other RExt pixel
+formats. This patch is distributed under FFmpeg's LGPL-2.1-or-later.
+
+--- a/libavcodec/dxva2.c
++++ b/libavcodec/dxva2.c
+@@ -44,6 +44,7 @@
+ DEFINE_GUID(ff_DXVA2_ModeVC1_D2010,      0x1b81beA4, 0xa0c7,0x11d3,0xb9,0x84,0x00,0xc0,0x4f,0x2e,0x73,0xc5);
+ DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main,  0x5b11d51b, 0x2f4c,0x4452,0xbc,0xc3,0x09,0xf2,0xa1,0x16,0x0c,0xc0);
+ DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main10,0x107af0e0, 0xef1a,0x4d19,0xab,0xa8,0x67,0xa1,0x63,0x07,0x3d,0x13);
++DEFINE_GUID(ff_DXVA2_ModeHEVC_VLD_Main10_444,0x0dabeffa,0x4458,0x4602,0xbc,0x03,0x07,0x95,0x65,0x9d,0x61,0x7c);
+ DEFINE_GUID(ff_DXVA2_ModeVP9_VLD_Profile0,0x463707f8,0xa1d0,0x4585,0x87,0x6d,0x83,0xaa,0x6d,0x60,0xb8,0x9e);
+ DEFINE_GUID(ff_DXVA2_ModeVP9_VLD_10bit_Profile2,0xa4c749ef,0x6ecf,0x48aa,0x84,0x48,0x50,0xa7,0xa1,0x16,0x5f,0xf7);
+ DEFINE_GUID(ff_DXVA2_ModeAV1_VLD_Profile0,0xb8be4ccb,0xcf53,0x46ba,0x8d,0x59,0xd6,0xb8,0xa6,0xda,0x5d,0x2a);
+@@ -70,6 +71,7 @@
+                                         AV_PROFILE_UNKNOWN};
+ static const int prof_hevc_main10[]  = {AV_PROFILE_HEVC_MAIN_10,
+                                         AV_PROFILE_UNKNOWN};
++static const int prof_hevc_rext[] = {AV_PROFILE_HEVC_REXT, AV_PROFILE_UNKNOWN};
+ static const int prof_vp9_profile0[] = {AV_PROFILE_VP9_0,
+                                         AV_PROFILE_UNKNOWN};
+ static const int prof_vp9_profile2[] = {AV_PROFILE_VP9_2,
+@@ -97,6 +99,7 @@
+     /* HEVC/H.265 */
+     { &ff_DXVA2_ModeHEVC_VLD_Main10, AV_CODEC_ID_HEVC, prof_hevc_main10 },
+     { &ff_DXVA2_ModeHEVC_VLD_Main,   AV_CODEC_ID_HEVC, prof_hevc_main },
++    { &ff_DXVA2_ModeHEVC_VLD_Main10_444, AV_CODEC_ID_HEVC, prof_hevc_rext },
+ 
+     /* VP8/9 */
+     { &ff_DXVA2_ModeVP9_VLD_Profile0,       AV_CODEC_ID_VP9, prof_vp9_profile0 },
+@@ -207,6 +210,10 @@
+             }
+         }
+         if (!found)
++            return 0;
++        /* This backport implements only RExt Main 4:4:4 10. */
++        if (avctx->codec_id == AV_CODEC_ID_HEVC && avctx->profile == AV_PROFILE_HEVC_REXT &&
++            avctx->sw_pix_fmt != AV_PIX_FMT_YUV444P10)
+             return 0;
+     }
+ 
+@@ -458,6 +465,7 @@
+     switch (pix_fmt) {
+     case AV_PIX_FMT_NV12:       return DXGI_FORMAT_NV12;
+     case AV_PIX_FMT_P010:       return DXGI_FORMAT_P010;
++    case AV_PIX_FMT_XV30:       return DXGI_FORMAT_Y410;
+     case AV_PIX_FMT_YUV420P:    return DXGI_FORMAT_420_OPAQUE;
+     default:                    return DXGI_FORMAT_UNKNOWN;
+     }
+@@ -627,8 +635,8 @@
+     else
+         num_surfaces += 2;
+ 
+-    frames_ctx->sw_format = avctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10 ?
+-                            AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
++    frames_ctx->sw_format = avctx->sw_pix_fmt == AV_PIX_FMT_YUV420P10 ? AV_PIX_FMT_P010 :
++                            avctx->sw_pix_fmt == AV_PIX_FMT_YUV444P10 ? AV_PIX_FMT_XV30 : AV_PIX_FMT_NV12;
+     frames_ctx->width = FFALIGN(avctx->coded_width, surface_alignment);
+     frames_ctx->height = FFALIGN(avctx->coded_height, surface_alignment);
+     frames_ctx->initial_pool_size = num_surfaces;
+--- a/libavcodec/dxva2_hevc.c
++++ b/libavcodec/dxva2_hevc.c
+@@ -32,7 +32,7 @@
+ #define MAX_SLICES 256
+ 
+ struct hevc_dxva2_picture_context {
+-    DXVA_PicParams_HEVC   pp;
++    DXVA_PicParams_HEVC_RangeExt ppext;
+     DXVA_Qmatrix_HEVC     qm;
+     unsigned              slice_count;
+     DXVA_Slice_HEVC_Short slice_short[MAX_SLICES];
+@@ -369,6 +369,50 @@
+ }
+ 
+ 
++/* HEVC Range Extension picture parameters (DXVA SDK 26100).
++ * Backport of FFmpeg PR 20334, Cameron Gutman, limited to D3D11VA Main44410. */
++static int fill_range_extension(const AVCodecContext *avctx, DXVA_PicParams_HEVC_RangeExt *ext)
++{
++    const HEVCContext *h = avctx->priv_data;
++    const HEVCPPS *pps = h->pps;
++    const HEVCSPS *sps = pps->sps;
++    unsigned i;
++    if (sps->chroma_format_idc != 3 || sps->bit_depth != 10 ||
++        sps->separate_colour_plane || pps->chroma_qp_offset_list_len_minus1 >= 6)
++        return AVERROR_INVALIDDATA;
++    if (sps->range_extension) {
++        ext->transform_skip_rotation_enabled_flag    = sps->transform_skip_rotation_enabled;
++        ext->transform_skip_context_enabled_flag     = sps->transform_skip_context_enabled;
++        ext->implicit_rdpcm_enabled_flag             = sps->implicit_rdpcm_enabled;
++        ext->explicit_rdpcm_enabled_flag             = sps->explicit_rdpcm_enabled;
++        ext->extended_precision_processing_flag      = sps->extended_precision_processing;
++        ext->intra_smoothing_disabled_flag           = sps->intra_smoothing_disabled;
++        ext->persistent_rice_adaptation_enabled_flag = sps->persistent_rice_adaptation_enabled;
++        ext->high_precision_offsets_enabled_flag     = sps->high_precision_offsets_enabled;
++        ext->cabac_bypass_alignment_enabled_flag     = sps->cabac_bypass_alignment_enabled;
++    }
++    if (pps->pps_range_extensions_flag) {
++        ext->cross_component_prediction_enabled_flag = pps->cross_component_prediction_enabled_flag;
++        ext->chroma_qp_offset_list_enabled_flag       = pps->chroma_qp_offset_list_enabled_flag;
++        ext->log2_sao_offset_scale_luma               = pps->log2_sao_offset_scale_luma;
++        ext->log2_sao_offset_scale_chroma             = pps->log2_sao_offset_scale_chroma;
++        if (pps->transform_skip_enabled_flag) {
++            if (pps->log2_max_transform_skip_block_size < 2)
++                return AVERROR_INVALIDDATA;
++            ext->log2_max_transform_skip_block_size_minus2 = pps->log2_max_transform_skip_block_size - 2;
++        }
++        if (pps->chroma_qp_offset_list_enabled_flag) {
++            ext->diff_cu_chroma_qp_offset_depth = pps->diff_cu_chroma_qp_offset_depth;
++            ext->chroma_qp_offset_list_len_minus1 = pps->chroma_qp_offset_list_len_minus1;
++            for (i = 0; i <= pps->chroma_qp_offset_list_len_minus1; ++i) {
++                ext->cb_qp_offset_list[i] = pps->cb_qp_offset_list[i];
++                ext->cr_qp_offset_list[i] = pps->cr_qp_offset_list[i];
++            }
++        }
++    }
++    return 0;
++}
++
+ static int dxva2_hevc_start_frame(AVCodecContext *avctx,
+                                   av_unused const AVBufferRef *buffer_ref,
+                                   av_unused const uint8_t *buffer,
+@@ -383,8 +427,12 @@
+     av_assert0(ctx_pic);
+ 
+     /* Fill up DXVA_PicParams_HEVC */
+-    if (ff_dxva2_hevc_fill_picture_parameters(avctx, ctx, &ctx_pic->pp) < 0)
++    memset(&ctx_pic->ppext, 0, sizeof(ctx_pic->ppext));
++    if (ff_dxva2_hevc_fill_picture_parameters(avctx, ctx, &ctx_pic->ppext.params) < 0)
+         return -1;
++    if (avctx->profile == AV_PROFILE_HEVC_REXT &&
++        fill_range_extension(avctx, &ctx_pic->ppext) < 0)
++        return AVERROR_INVALIDDATA;
+ 
+     /* Fill up DXVA_Qmatrix_HEVC */
+     ff_dxva2_hevc_fill_scaling_lists(avctx, ctx, &ctx_pic->qm);
+@@ -422,14 +470,15 @@
+ {
+     HEVCContext *h = avctx->priv_data;
+     struct hevc_dxva2_picture_context *ctx_pic = h->cur_frame->hwaccel_picture_private;
+-    int scale = ctx_pic->pp.dwCodingParamToolFlags & 1;
++    int scale = ctx_pic->ppext.params.dwCodingParamToolFlags & 1;
+     int ret;
+ 
+     if (ctx_pic->slice_count <= 0 || ctx_pic->bitstream_size <= 0)
+         return -1;
+ 
+     ret = ff_dxva2_common_end_frame(avctx, h->cur_frame->f,
+-                                    &ctx_pic->pp, sizeof(ctx_pic->pp),
++                                    &ctx_pic->ppext.params,
++                                    avctx->profile == AV_PROFILE_HEVC_REXT ? sizeof(ctx_pic->ppext) : sizeof(ctx_pic->ppext.params),
+                                     scale ? &ctx_pic->qm : NULL, scale ? sizeof(ctx_pic->qm) : 0,
+                                     commit_bitstream_and_slice_buffer);
+     return ret;
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -680,6 +680,9 @@
+ #endif
+         break;
+     case AV_PIX_FMT_YUV444P10:
++#if CONFIG_HEVC_D3D11VA2_HWACCEL
++        *fmt++ = AV_PIX_FMT_D3D11;
++#endif
+ #if CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL
+         *fmt++ = AV_PIX_FMT_VIDEOTOOLBOX;
+ #endif

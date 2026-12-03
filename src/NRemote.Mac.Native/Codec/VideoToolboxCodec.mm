@@ -1,0 +1,235 @@
+#import <Foundation/Foundation.h>
+#import <CoreVideo/CoreVideo.h>
+#import <CoreMedia/CoreMedia.h>
+#include "VideoToolboxCodec.h"
+#include "../../NRemote.Media/Codec/HevcFormat.h"
+#include <stdexcept>
+#include <algorithm>
+#include <cstring>
+#include <string>
+
+namespace nr::mac {
+namespace {
+void check(OSStatus status,const char* operation){
+    if(status!=noErr)throw std::runtime_error(std::string(operation)+": "+std::to_string(status));
+}
+void property(VTSessionRef s,CFStringRef key,CFTypeRef value){check(VTSessionSetProperty(s,key,value),"VTSessionSetProperty");}
+bool hardware(VTSessionRef s,CFStringRef key){
+    CFTypeRef value=nullptr;
+    auto hr=VTSessionCopyProperty(s,key,kCFAllocatorDefault,&value);
+    bool ok=hr==noErr&&value==kCFBooleanTrue;if(value)CFRelease(value);return ok;
+}
+void append(std::vector<uint8_t>& dst,const uint8_t* p,size_t size){
+    if(!AppendNal(dst,p,size))throw std::runtime_error("Video access unit too large");
+}
+CMVideoCodecType codec_type(VideoCodec codec){
+    if(!ValidCodec(codec))throw std::invalid_argument("Unsupported video codec");
+    return IsHevc(codec)?kCMVideoCodecType_HEVC:kCMVideoCodecType_H264;
+}
+OSStatus parameter_set(VideoCodec codec,CMFormatDescriptionRef format,size_t index,
+    const uint8_t** data,size_t* size,size_t* count,int* length){
+    return IsHevc(codec)
+        ?CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format,index,data,size,count,length)
+        :CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format,index,data,size,count,length);
+}
+}
+bool HdrImage(CVPixelBufferRef image){
+    if(!image||CVPixelBufferGetPixelFormatType(image)!=kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)return false;
+    auto eq=[&](CFStringRef key,CFStringRef expected){
+        auto value=CVBufferCopyAttachment(image,key,nullptr);
+        const bool ok=value&&CFEqual(value,expected);if(value)CFRelease(value);return ok;
+    };
+    return eq(kCVImageBufferColorPrimariesKey,kCVImageBufferColorPrimaries_ITU_R_2020)&&
+        eq(kCVImageBufferTransferFunctionKey,kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)&&
+        eq(kCVImageBufferYCbCrMatrixKey,kCVImageBufferYCbCrMatrix_ITU_R_2020);
+}
+void SetColourAttachments(CVPixelBufferRef image,VideoCodec codec){
+    CVBufferSetAttachment(image,kCVImageBufferColorPrimariesKey,IsHdr(codec)?kCVImageBufferColorPrimaries_ITU_R_2020:kCVImageBufferColorPrimaries_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(image,kCVImageBufferTransferFunctionKey,IsHdr(codec)?kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ:kCVImageBufferTransferFunction_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(image,kCVImageBufferYCbCrMatrixKey,IsHdr(codec)?kCVImageBufferYCbCrMatrix_ITU_R_2020:kCVImageBufferYCbCrMatrix_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
+}
+Encoder::Encoder(const EncoderSettings& settings):settings_(settings){
+    @autoreleasepool {
+        NSDictionary* spec=@{(__bridge id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
+        NSDictionary* attrs=@{(__bridge id)kCVPixelBufferPixelFormatTypeKey:@(CaptureFormat(settings.codec)),
+            (__bridge id)kCVPixelBufferIOSurfacePropertiesKey:@{}};
+        try{
+            check(VTCompressionSessionCreate(kCFAllocatorDefault,settings.width,settings.height,codec_type(settings.codec),
+                (__bridge CFDictionaryRef)spec,(__bridge CFDictionaryRef)attrs,nullptr,Callback,this,&session_),"Hardware video encoder creation");
+            property(session_,kVTCompressionPropertyKey_RealTime,kCFBooleanTrue);
+            property(session_,kVTCompressionPropertyKey_AllowFrameReordering,kCFBooleanFalse);
+            CFStringRef profile=Is444(settings.codec)?CFSTR("HEVC_Main44410_AutoLevel"):
+                IsHdr(settings.codec)?kVTProfileLevel_HEVC_Main10_AutoLevel:
+                IsHevc(settings.codec)?kVTProfileLevel_HEVC_Main_AutoLevel:kVTProfileLevel_H264_Main_AutoLevel;
+            if(Is444(settings.codec)){
+                CFDictionaryRef raw=nullptr;
+                check(VTSessionCopySupportedPropertyDictionary(session_,&raw),"Reading hardware encoder profiles");
+                NSDictionary* props=CFBridgingRelease(raw);
+                NSArray* values=props[(__bridge id)kVTCompressionPropertyKey_ProfileLevel][(__bridge id)kVTPropertySupportedValueListKey];
+                if(![values containsObject:(__bridge id)profile])throw std::runtime_error("HEVC 4:4:4 10-bit profile not advertised");
+            }
+            property(session_,kVTCompressionPropertyKey_ProfileLevel,profile);
+            if(Is444(settings.codec)||IsHdr(settings.codec)){
+                property(session_,kVTCompressionPropertyKey_ColorPrimaries,IsHdr(settings.codec)?kCVImageBufferColorPrimaries_ITU_R_2020:kCVImageBufferColorPrimaries_ITU_R_709_2);
+                property(session_,kVTCompressionPropertyKey_TransferFunction,IsHdr(settings.codec)?kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ:kCVImageBufferTransferFunction_ITU_R_709_2);
+                property(session_,kVTCompressionPropertyKey_YCbCrMatrix,IsHdr(settings.codec)?kCVImageBufferYCbCrMatrix_ITU_R_2020:kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+            }
+            property(session_,kVTCompressionPropertyKey_AverageBitRate,(__bridge CFNumberRef)@(settings.bitrate));
+            property(session_,kVTCompressionPropertyKey_ExpectedFrameRate,(__bridge CFNumberRef)@(settings.fps));
+            property(session_,kVTCompressionPropertyKey_MaxKeyFrameInterval,(__bridge CFNumberRef)@(settings.fps*2));
+            property(session_,kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,(__bridge CFNumberRef)@2);
+            check(VTCompressionSessionPrepareToEncodeFrames(session_),"Preparing hardware encoder");
+            if(!hardware(session_,kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder))
+                throw std::runtime_error("Hardware video encoder was not selected");
+        }catch(...){if(session_){VTCompressionSessionInvalidate(session_);CFRelease(session_);session_=nullptr;}throw;}
+    }
+}
+Encoder::~Encoder(){
+    if(session_){VTCompressionSessionCompleteFrames(session_,kCMTimeInvalid);VTCompressionSessionInvalidate(session_);CFRelease(session_);}
+}
+bool Encoder::Submit(CVPixelBufferRef frame,int64_t pts,bool force){
+    if(error_||!frame||CVPixelBufferGetWidth(frame)!=settings_.width||CVPixelBufferGetHeight(frame)!=settings_.height)return false;
+    if(CVPixelBufferGetPixelFormatType(frame)!=CaptureFormat(settings_.codec)||(IsHdr(settings_.codec)&&!HdrImage(frame))){error_=-3;return false;}
+    if(pending_.load()>=3){if(force)idr_=true;return false;}
+    @autoreleasepool {
+        bool key=idr_.exchange(false)||force;
+        NSDictionary* options=key?@{(__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES}:nil;
+        ++pending_;
+        auto result=VTCompressionSessionEncodeFrame(session_,frame,CMTimeMake(pts,10000000),
+            CMTimeMake(1,settings_.fps),(__bridge CFDictionaryRef)options,nullptr,nullptr);
+        if(result!=noErr){--pending_;error_=result;idr_=true;return false;}
+        return true;
+    }
+}
+void Encoder::Callback(void* context,void*,OSStatus status,VTEncodeInfoFlags flags,CMSampleBufferRef sample){
+    auto& self=*static_cast<Encoder*>(context);
+    try{self.Output(status,flags,sample);}catch(...){self.error_=-1;}
+    --self.pending_;
+}
+void Encoder::Output(OSStatus status,VTEncodeInfoFlags flags,CMSampleBufferRef sample){
+    if(status!=noErr){error_=status;return;}
+    if((flags&kVTEncodeInfo_FrameDropped)||!sample||!CMSampleBufferDataIsReady(sample)){idr_=true;return;}
+    EncodedAccessUnit packet;
+    auto attachments=CMSampleBufferGetSampleAttachmentsArray(sample,false);
+    bool key=true;
+    if(attachments&&CFArrayGetCount(attachments)){
+        auto dict=(CFDictionaryRef)CFArrayGetValueAtIndex(attachments,0);
+        key=!CFDictionaryContainsKey(dict,kCMSampleAttachmentKey_NotSync);
+    }
+    packet.keyframe=key;
+    auto pts=CMSampleBufferGetPresentationTimeStamp(sample);
+    packet.pts_100ns=CMTimeConvertScale(pts,10000000,kCMTimeRoundingMethod_Default).value;
+    auto format=CMSampleBufferGetFormatDescription(sample);
+    int header_length=0;size_t parameter_count=0;
+    check(parameter_set(settings_.codec,format,0,nullptr,nullptr,&parameter_count,&header_length),"Video parameters");
+    if(header_length!=4||parameter_count<(IsHevc(settings_.codec)?3u:2u)||parameter_count>16)throw std::runtime_error("Unexpected codec configuration");
+    if(key)for(size_t i=0;i<parameter_count;++i){
+        const uint8_t* parameter=nullptr;size_t length=0;
+        check(parameter_set(settings_.codec,format,i,&parameter,&length,nullptr,nullptr),"Video parameter set");
+        append(packet.annex_b,parameter,length);
+    }
+    auto block=CMSampleBufferGetDataBuffer(sample);
+    if(!block)throw std::runtime_error("Missing encoded sample");
+    size_t length=CMBlockBufferGetDataLength(block);
+    if(!length||length>MaxAccessUnit)throw std::runtime_error("Invalid encoded sample size");
+    std::vector<uint8_t> avcc(length);
+    check(CMBlockBufferCopyDataBytes(block,0,length,avcc.data()),"Reading compressed access unit");
+    size_t pos=0;
+    while(pos+4<=length){
+        size_t n=(size_t(avcc[pos])<<24)|(size_t(avcc[pos+1])<<16)|(size_t(avcc[pos+2])<<8)|avcc[pos+3];
+        pos+=4;if(!n||n>length-pos)throw std::runtime_error("Invalid AVCC NAL size");
+        append(packet.annex_b,avcc.data()+pos,n);pos+=n;
+    }
+    if(pos!=length)throw std::runtime_error("Incomplete NAL");
+    packet.keyframe=RandomAccess(settings_.codec,packet.annex_b);
+    if(packet.keyframe&&!ParameterSets(settings_.codec,packet.annex_b)){idr_=true;return;}
+    if((Is444(settings_.codec)||IsHdr(settings_.codec))&&!HevcSpsMatches(settings_,packet.annex_b,packet.keyframe))throw std::runtime_error("Unexpected coded colour profile");
+    std::lock_guard lock(mutex_);
+    if(queue_.size()>=6||bytes_+packet.annex_b.size()>24*1024*1024){
+        queue_.clear();bytes_=0;idr_=true;
+        if(!packet.keyframe)return;
+    }
+    bytes_+=packet.annex_b.size();queue_.push_back(std::move(packet));
+}
+bool Encoder::Poll(EncodedAccessUnit& packet){
+    std::lock_guard lock(mutex_);if(queue_.empty())return false;
+    packet=std::move(queue_.front());bytes_-=packet.annex_b.size();queue_.pop_front();return true;
+}
+Decoder::~Decoder(){Close();std::lock_guard lock(mutex_);if(latest_)CVPixelBufferRelease(latest_);}
+void Decoder::Close()noexcept{
+    if(session_){VTDecompressionSessionWaitForAsynchronousFrames(session_);VTDecompressionSessionInvalidate(session_);CFRelease(session_);session_=nullptr;}
+    if(format_){CFRelease(format_);format_=nullptr;}
+}
+void Decoder::Rebuild(){
+    @autoreleasepool {
+        Close();
+        const uint8_t* sets[]={sps_.data(),pps_.data()};size_t sizes[]={sps_.size(),pps_.size()};
+        if(IsHevc(settings_.codec)){
+            const uint8_t* hevc_sets[]={vps_.data(),sps_.data(),pps_.data()};
+            size_t hevc_sizes[]={vps_.size(),sps_.size(),pps_.size()};
+            check(CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault,3,hevc_sets,hevc_sizes,4,nullptr,&format_),"HEVC format");
+        }else check(CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault,2,sets,sizes,4,&format_),"H.264 format");
+        auto dimensions=CMVideoFormatDescriptionGetDimensions(format_);
+        if(dimensions.width<int(settings_.width)||dimensions.height<int(settings_.height)||
+            dimensions.width>int((settings_.width+15)&~15u)||dimensions.height>int((settings_.height+15)&~15u))
+            throw std::runtime_error("Decoded format differs from approved dimensions");
+        NSDictionary* spec=@{(__bridge id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:@YES};
+        NSDictionary* attrs=@{(__bridge id)kCVPixelBufferPixelFormatTypeKey:@(DecodeFormat(settings_.codec)),
+            (__bridge id)kCVPixelBufferMetalCompatibilityKey:@YES,(__bridge id)kCVPixelBufferIOSurfacePropertiesKey:@{}};
+        VTDecompressionOutputCallbackRecord callback{Callback,this};
+        check(VTDecompressionSessionCreate(kCFAllocatorDefault,format_,(__bridge CFDictionaryRef)spec,
+            (__bridge CFDictionaryRef)attrs,&callback,&session_),"Hardware video decoder creation");
+        if(!hardware(session_,kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder))
+            throw std::runtime_error("Hardware video decoder was not selected");
+        property(session_,kVTDecompressionPropertyKey_RealTime,kCFBooleanTrue);
+    }
+}
+bool Decoder::Submit(const EncodedAccessUnit& packet){
+    if(error_||packet.annex_b.empty()||packet.annex_b.size()>MaxAccessUnit)return false;
+    if((Is444(settings_.codec)||IsHdr(settings_.codec))&&!HevcSpsMatches(settings_,packet.annex_b,packet.keyframe)){error_=-4;return false;}
+    bool changed=false;std::vector<uint8_t> avcc;
+    bool valid=true;
+    VisitNals(packet.annex_b,[&](const uint8_t* data,size_t size){
+        if(!valid)return;
+        int type=NalType(settings_.codec,data,size);
+        if(type<0){valid=false;return;}
+        bool hevc=IsHevc(settings_.codec);
+        if(hevc?(type>=32&&type<=34):(type==7||type==8)){
+            auto& v=hevc?(type==32?vps_:type==33?sps_:pps_):(type==7?sps_:pps_);
+            if(size>65536){valid=false;return;}
+            if(v.size()!=size||!std::equal(v.begin(),v.end(),data)){v.assign(data,data+size);changed=true;}
+        }
+        uint32_t n=uint32_t(size);
+        avcc.insert(avcc.end(),{uint8_t(n>>24),uint8_t(n>>16),uint8_t(n>>8),uint8_t(n)});
+        avcc.insert(avcc.end(),data,data+size);
+    });
+    if(!valid||sps_.empty()||pps_.empty()||avcc.empty()||(IsHevc(settings_.codec)&&vps_.empty()))return false;
+    try{
+        if(!session_||changed)Rebuild();
+        CMBlockBufferRef block=nullptr;
+        check(CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,nullptr,avcc.size(),kCFAllocatorDefault,nullptr,0,avcc.size(),0,&block),"Allocating compressed sample");
+        auto hr=CMBlockBufferReplaceDataBytes(avcc.data(),block,0,avcc.size());
+        if(hr!=noErr){CFRelease(block);check(hr,"Writing compressed sample");}
+        CMSampleTimingInfo timing{CMTimeMake(1,settings_.fps),CMTimeMake(packet.pts_100ns,10000000),kCMTimeInvalid};
+        size_t size=avcc.size();CMSampleBufferRef sample=nullptr;
+        hr=CMSampleBufferCreateReady(kCFAllocatorDefault,block,format_,1,1,&timing,1,&size,&sample);
+        CFRelease(block);check(hr,"Creating compressed sample");
+        VTDecodeInfoFlags flags=0;
+        hr=VTDecompressionSessionDecodeFrame(session_,sample,0,nullptr,&flags);CFRelease(sample);
+        check(hr,"Decoding video");
+        check(VTDecompressionSessionWaitForAsynchronousFrames(session_),"Completing decode");
+        return error_.load()==0;
+    }catch(...){error_=-1;return false;}
+}
+void Decoder::Callback(void* context,void*,OSStatus status,VTDecodeInfoFlags,CVImageBufferRef image,CMTime,CMTime){
+    static_cast<Decoder*>(context)->Output(status,image);
+}
+void Decoder::Output(OSStatus status,CVImageBufferRef image){
+    if(status!=noErr){error_=status;return;}if(!image)return;
+    if(CVPixelBufferGetPixelFormatType(image)!=DecodeFormat(settings_.codec)||(IsHdr(settings_.codec)&&!HdrImage(image))){error_=-3;return;}
+    size_t w=CVPixelBufferGetWidth(image),h=CVPixelBufferGetHeight(image);
+    if(w<settings_.width||h<settings_.height||w>((settings_.width+15)&~15u)||h>((settings_.height+15)&~15u)){error_=-2;return;}
+    std::lock_guard lock(mutex_);if(latest_)CVPixelBufferRelease(latest_);latest_=CVPixelBufferRetain(image);
+}
+CVPixelBufferRef Decoder::Take(){std::lock_guard lock(mutex_);auto result=latest_;latest_=nullptr;return result;}
+}

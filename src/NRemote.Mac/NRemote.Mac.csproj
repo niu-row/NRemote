@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup><ProjectReference Include="../NRemote.Core/NRemote.Core.csproj" /></ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="NRemote.Mac.Tests" /><InternalsVisibleTo Include="NRemote.Media.Tests" /></ItemGroup>
+</Project>

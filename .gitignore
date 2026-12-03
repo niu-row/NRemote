@@ -1,0 +1,15 @@
+**/bin/
+**/obj/
+.vs/
+artifacts/
+*.user
+*.suo
+TestResults/
+vcpkg_installed/
+.DS_Store
+.idea/
+*.pfx
+*.p12
+*.key
+.env
+.env.local

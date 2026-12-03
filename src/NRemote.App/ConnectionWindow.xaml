@@ -1,0 +1,120 @@
+<Window x:Class="NRemote.App.ConnectionWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="NRemote · 远程桌面配置" Width="1080" Height="740" MinWidth="870" MinHeight="620"
+    WindowStartupLocation="CenterScreen" Loaded="OnLoaded" Closed="OnClosed" LocationChanged="OnLocationChanged" PreviewKeyDown="OnViewKeyDown">
+    <Grid Margin="24" Background="{StaticResource Canvas}">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <DockPanel Margin="0,0,0,12">
+            <Button DockPanel.Dock="Right" Content="断开连接" Click="Disconnect" Style="{StaticResource DangerButton}"/>
+            <Button x:Name="FilesButton" DockPanel.Dock="Right" Content="文件传输" Click="OpenFiles" Margin="0,0,8,0" IsEnabled="False" VerticalAlignment="Center"/>
+            <StackPanel>
+                <TextBlock x:Name="PeerTitle" Style="{StaticResource PageTitle}"/>
+                <TextBlock x:Name="ConnectionInfo" Foreground="{StaticResource Muted}" Margin="0,5,0,0"/>
+            </StackPanel>
+        </DockPanel>
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="330"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <Border Style="{StaticResource Card}" Padding="16" Margin="0,0,16,0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel>
+                        <TextBlock Text="显示与画质" Style="{StaticResource SectionTitle}" Margin="0,0,0,8"/>
+                        <TextBlock Text="被控显示器"/>
+                        <ComboBox x:Name="RemoteDisplays" SelectionChanged="DisplayChanged" Margin="0,4,0,8"/>
+                        <TextBlock x:Name="DisplaySummary" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,0,0,8"/>
+                        <TextBlock Text="分辨率策略"/>
+                        <ComboBox x:Name="ResolutionMode" SelectedIndex="0" SelectionChanged="SettingsChanged" Margin="0,4,0,8">
+                            <ComboBoxItem Content="跟随当前主控显示器"/>
+                            <ComboBoxItem Content="保持被控端分辨率"/>
+                            <ComboBoxItem Content="自定义分辨率"/>
+                            <ComboBoxItem Content="虚拟扩展屏"/><ComboBoxItem Content="跟随远控窗口"/>
+                        </ComboBox>
+                        <CheckBox x:Name="AllowSuper" Content="独占超级屏（虚拟主屏）" IsChecked="True" Checked="SettingsChanged" Unchecked="SettingsChanged" Margin="0,0,0,8"/>
+                        <Border Height="1" Background="{StaticResource Stroke}" Margin="0,3,0,8"/>
+                        <TextBlock Text="系统缩放" Style="{StaticResource SectionTitle}" Margin="0,0,0,6"/>
+                        <TextBlock Text="改变被控端文字、图标与界面大小，不放大视频画面。" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                        <CheckBox x:Name="RequestScale" Content="允许连接中调整系统缩放" IsEnabled="False" Margin="0,0,0,8" ToolTip="需要被控端批准，断开后恢复"/>
+                        <CheckBox x:Name="ApplyDpi" Content="初始调整被控系统缩放" Checked="SettingsChanged" Unchecked="SettingsChanged" Margin="0,0,0,6"/><TextBlock Text="初始比例（%）" Margin="0,6,0,0"/><CheckBox x:Name="FollowLocalDpi" Content="跟随当前主控显示器 DPI" IsChecked="True" Checked="SettingsChanged" Unchecked="SettingsChanged" Margin="0,5,0,0"/>
+                        <ComboBox x:Name="DpiMode" IsEditable="True" Text="100" SelectionChanged="SettingsChanged" LostKeyboardFocus="DpiInputChanged" Margin="0,4,0,8">
+                            <ComboBoxItem Content="100"/><ComboBoxItem Content="125"/><ComboBoxItem Content="150"/><ComboBoxItem Content="175"/><ComboBoxItem Content="200"/><ComboBoxItem Content="225"/><ComboBoxItem Content="250"/>
+                        </ComboBox>
+                        <Border Height="1" Background="{StaticResource Stroke}" Margin="0,3,0,8"/><TextBlock Text="画质与帧率" Style="{StaticResource SectionTitle}" Margin="0,0,0,8"/>
+                        <DockPanel Margin="0,0,0,6">
+                            <TextBlock Text="编码" Width="65" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="StreamCodec" SelectedIndex="0">
+                                <ComboBoxItem Content="自动（优先 HEVC）"/><ComboBoxItem Content="H.264 · 兼容"/>
+                                <ComboBoxItem x:Name="HevcChoice" Content="HEVC Main · 高效" IsEnabled="False"/>
+                                <ComboBoxItem x:Name="FourFourFourChoice" Content="HEVC 4:4:4 · 真彩" IsEnabled="False"/>
+                                <ComboBoxItem x:Name="HdrChoice" Content="HEVC HDR10 · PQ" IsEnabled="False"/>
+                            </ComboBox>
+                        </DockPanel>
+                        <TextBlock Text="真彩 / HDR 按双端硬件与显示能力启用" Style="{StaticResource Caption}" Margin="65,0,0,8"/>
+                        <DockPanel Margin="0,0,0,6">
+                            <TextBlock Text="帧率" Width="65" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="StreamFps" SelectedIndex="1">
+                                <ComboBoxItem Content="30"/><ComboBoxItem Content="60"/><ComboBoxItem Content="90"/>
+                                <ComboBoxItem Content="120"/><ComboBoxItem Content="144"/>
+                            </ComboBox>
+                        </DockPanel>
+                        <DockPanel Margin="0,0,0,6">
+                            <TextBlock Text="码率 Mbps" Width="75" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="StreamBitrate" SelectedIndex="2">
+                                <ComboBoxItem Content="8"/><ComboBoxItem Content="14"/><ComboBoxItem Content="30"/>
+                                <ComboBoxItem Content="50"/><ComboBoxItem Content="80"/><ComboBoxItem Content="150"/>
+                            </ComboBox>
+                        </DockPanel>
+                        <Border Height="1" Background="{StaticResource Stroke}" Margin="0,7,0,9"/>
+                        <Expander x:Name="AdvancedDisplay" IsExpanded="False" Header="高级显示设置" Foreground="{StaticResource Foreground}" FontWeight="SemiBold">
+                            <StackPanel Margin="0,14,0,0" TextElement.FontWeight="Normal">
+                                <TextBlock Text="目标分辨率（物理像素）"/>
+                                <Grid Margin="0,4,0,8">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <TextBox x:Name="WidthText" TextChanged="SettingsChanged"/>
+                                    <TextBlock Grid.Column="1" Text="×" VerticalAlignment="Center" Margin="6,0"/>
+                                    <TextBox Grid.Column="2" x:Name="HeightText" TextChanged="SettingsChanged"/>
+                                </Grid>
+                                <TextBlock Text="刷新率（Hz）"/>
+                                <TextBox x:Name="RefreshText" TextChanged="SettingsChanged" Margin="0,4,0,8"/>
+
+                            </StackPanel>
+                        </Expander>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+            <Border Grid.Column="1" Style="{StaticResource Card}" Padding="18">
+                <Grid>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <StackPanel Margin="0,0,0,14"><TextBlock Text="画面预览" Style="{StaticResource SectionTitle}" Margin="0,0,0,10"/><DockPanel>
+                        <ComboBox x:Name="ViewMode" DockPanel.Dock="Left" SelectedIndex="0" MinWidth="136" SelectionChanged="SettingsChanged">
+                            <ComboBoxItem Content="自适应"/><ComboBoxItem Content="实际大小 1:1"/><ComboBoxItem Content="填充"/><ComboBoxItem Content="拉伸"/><ComboBoxItem Content="自定义画面倍率"/>
+                        </ComboBox>
+                        <DockPanel Margin="12,0,0,0">
+                            <DockPanel.Style><Style TargetType="DockPanel"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers><DataTrigger Binding="{Binding SelectedIndex, ElementName=ViewMode}" Value="4"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers></Style></DockPanel.Style>
+                            <TextBlock Text="{Binding Value, ElementName=Zoom, StringFormat={}{0:0}%}" DockPanel.Dock="Right" Width="42" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
+                            <Slider x:Name="Zoom" Minimum="25" Maximum="400" Value="100" IsEnabled="False" TickFrequency="25" IsSnapToTickEnabled="True" ValueChanged="SettingsChanged" VerticalAlignment="Center" AutomationProperties.Name="预览画面倍率"/>
+                        </DockPanel>
+                    </DockPanel></StackPanel>
+                    <Border Grid.Row="1" x:Name="Preview" Background="#172238" CornerRadius="9" ClipToBounds="True" SizeChanged="SettingsChanged"
+                        PreviewMouseLeftButtonDown="PanStart" PreviewMouseLeftButtonUp="PanStop" PreviewMouseMove="PanMove">
+                        <Canvas x:Name="PreviewCanvas" ClipToBounds="True">
+                            <Border x:Name="FrameOutline" BorderBrush="#6FB5FF" BorderThickness="2" Background="#223C5C">
+                                <TextBlock Text="显示区域预览&#x0a;连接后显示实际桌面" TextAlignment="Center" Foreground="White" TextWrapping="Wrap"
+                                    HorizontalAlignment="Center" VerticalAlignment="Center" Margin="12"/>
+                            </Border>
+                        </Canvas>
+                    </Border>
+                    <TextBlock Grid.Row="2" x:Name="GeometryText" Style="{StaticResource Caption}" Margin="0,10,0,0"/>
+                    <Border Grid.Row="3" Background="{StaticResource AccentTint}" CornerRadius="9" Padding="14" Margin="0,12,0,0">
+                        <StackPanel><TextBlock Text="连接方案" FontWeight="SemiBold" Foreground="{StaticResource Accent}"/><TextBlock x:Name="PlanText" TextWrapping="Wrap" Margin="0,7,0,0"/></StackPanel>
+                    </Border>
+                </Grid>
+            </Border>
+        </Grid>
+        <Border Grid.Row="2" Style="{StaticResource Card}" Padding="16" Margin="0,16,0,0">
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBlock x:Name="SessionState" Text="加密会话已建立；开启桌面时需被控端批准。" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="0,0,15,0"/>
+                <StackPanel Grid.Column="1" Orientation="Horizontal"><CheckBox x:Name="RequestControl" Content="请求键鼠控制" VerticalAlignment="Center" Margin="0,0,16,0"/><CheckBox x:Name="RequestAudio" Content="系统声音" ToolTip="单独请求系统音频，不包括麦克风" VerticalAlignment="Center" Margin="0,0,12,0" IsEnabled="False"/><CheckBox x:Name="RequestClipboard" Content="文本剪贴板" ToolTip="单独请求双向手动文本传输权限" VerticalAlignment="Center" Margin="0,0,16,0" IsEnabled="False"/><Button x:Name="StartDesktopButton" Content="开始远程桌面" Click="StartDesktop" Style="{StaticResource PrimaryButton}" MinWidth="146"/></StackPanel>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

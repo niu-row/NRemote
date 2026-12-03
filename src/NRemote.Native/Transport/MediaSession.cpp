@@ -1,0 +1,299 @@
+#include "../../NRemote.Media/Transport/RtcPeer.h"
+#include "../../NRemote.Media/Codec/VideoBitstream.h"
+#include "../../NRemote.Media/Timing/FramePacer.h"
+#include "../Capture/DesktopVideoSource.h"
+#include "../Audio/WasapiAudio.h"
+#include "../Codec/VideoDecoder.h"
+#include "../Renderer/SwapChainOutput.h"
+#include "../Interop/nremote_native.h"
+#include <Windows.h>
+#include <mferror.h>
+#include <thread>
+#include <future>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <new>
+
+using namespace std::chrono_literals;
+using Microsoft::WRL::ComPtr;
+namespace {
+struct Runtime {
+    HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    HRESULT mf=FAILED(com)?com:MFStartup(MF_VERSION,MFSTARTUP_LITE);
+    ~Runtime(){if(SUCCEEDED(mf))MFShutdown();if(SUCCEEDED(com))CoUninitialize();}
+};
+// A per-worker high-resolution wait avoids changing the system timer period.
+class MediaWait final {
+public:
+    MediaWait():timer_(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_MODIFY_STATE|SYNCHRONIZE)){}
+    ~MediaWait(){if(timer_)CloseHandle(timer_);}
+    void PollDelay() const noexcept {
+        LARGE_INTEGER due{};due.QuadPart=-10000;
+        if(!timer_||!SetWaitableTimer(timer_,&due,0,nullptr,nullptr,FALSE)||
+            WaitForSingleObject(timer_,20)!=WAIT_OBJECT_0)std::this_thread::sleep_for(1ms);
+    }
+private:
+    HANDLE timer_;
+};
+constexpr auto InvalidSdp=HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+constexpr auto ConnectionLost=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
+}
+
+struct NrMedia {
+    std::shared_ptr<nr::RtcPeer> peer;
+    std::thread worker,audio_worker;
+    nr::AudioCounters audio_counters;
+    std::atomic<bool> muted{false};
+    std::atomic<bool> stop{false};
+    std::atomic<HRESULT> error{S_OK};
+    std::atomic<uint64_t> processed{0};
+    std::atomic<uint32_t> failure_stage{0};
+    std::atomic<HRESULT> last_error{S_OK};
+    std::mutex view_mutex;
+    NrViewport viewport{};
+    NrMediaInfo info{};
+    bool sender=false;
+
+    ~NrMedia() {
+        stop.store(true);
+        if(audio_worker.joinable())audio_worker.join();
+        if(worker.joinable())worker.join();
+        if(peer)peer->Close();
+    }
+    bool Running() const {return !stop && !peer->Failed() && SUCCEEDED(error.load());}
+};
+
+namespace {
+HRESULT await_peer(NrMedia& session) {
+    const auto deadline=std::chrono::steady_clock::now()+20s;
+    while(session.Running() && !session.peer->IsOpen()) {
+        if(std::chrono::steady_clock::now()>deadline)return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        std::this_thread::sleep_for(10ms);
+    }
+    return session.Running()?S_OK:ConnectionLost;
+}
+
+void host_worker(NrMedia& session,std::wstring display,uint32_t fps,uint32_t bitrate,std::promise<HRESULT> init) noexcept {
+    bool announced=false;
+    auto finish=[&](HRESULT hr){if(!announced){init.set_value(hr);announced=true;}session.error.store(hr);};
+    try {
+        Runtime runtime;
+        if(FAILED(runtime.mf)){finish(runtime.mf);return;}
+        std::unique_ptr<nr::DesktopVideoSource> source;
+        HRESULT hr=nr::DesktopVideoSource::Create(display.c_str(),fps,bitrate,source,static_cast<nr::VideoCodec>(session.info.codec),session.info.cursorless!=0);
+        if(FAILED(hr)){finish(hr);return;}
+        const auto& settings=source->Settings();
+        session.info={settings.width,settings.height,settings.fps,settings.bitrate,session.info.audio,session.info.codec,source->Cursorless()?1u:0u};
+        init.set_value(S_OK);announced=true;
+        hr=await_peer(session);
+        if(FAILED(hr)){if(!session.stop)finish(hr);return;}
+        auto start=std::chrono::steady_clock::now();
+        auto last_open=start;
+        nr::FramePacer pacer(settings.fps,start);
+        MediaWait wait;
+        bool idr=true;
+        while(session.Running()) {
+            if(!session.peer->IsOpen()) {
+                if(std::chrono::steady_clock::now()-last_open>5s){finish(ConnectionLost);return;}
+                idr=true;std::this_thread::sleep_for(5ms);continue;
+            }
+            auto now=std::chrono::steady_clock::now();
+            last_open=now;
+            for(unsigned i=0;i<8;++i){
+                nr::EncodedAccessUnit packet;
+                session.failure_stage=2;
+                hr=source->Poll(packet);
+                if(hr==S_FALSE)break;
+                if(FAILED(hr)){finish(hr);return;}
+                if(!session.peer->Send(packet))idr=true;
+                ++session.processed;
+            }
+            now=std::chrono::steady_clock::now();
+            if(pacer.Take(now)) {
+                idr=idr || session.peer->TakeKeyframeRequest();
+                const auto ticks=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count()/100;
+                session.failure_stage=1;
+                hr=source->SubmitFrame(ticks,idr,0);
+                if(FAILED(hr)){finish(hr);return;}
+                if(hr==S_OK)idr=false;
+            }
+            wait.PollDelay();
+        }
+        if(!session.stop)finish(ConnectionLost);
+    }catch(const std::bad_alloc&){finish(E_OUTOFMEMORY);}
+     catch(...){finish(E_FAIL);}
+}
+
+void view_worker(NrMedia& session,HWND window,std::promise<HRESULT> init) noexcept {
+    bool announced=false;
+    auto finish=[&](HRESULT hr){if(!announced){init.set_value(hr);announced=true;}session.error.store(hr);};
+    try {
+        Runtime runtime;
+        if(FAILED(runtime.mf)){finish(runtime.mf);return;}
+        auto settings=nr::EncoderSettings{session.info.width,session.info.height,session.info.fps,session.info.bitrate,static_cast<nr::VideoCodec>(session.info.codec)};
+        ComPtr<ID3D11Device> device;
+        HRESULT hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT|D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            nullptr,0,D3D11_SDK_VERSION,&device,nullptr,nullptr);
+        if(FAILED(hr)){finish(hr);return;}
+        std::unique_ptr<nr::VideoDecoder> decoder;
+        hr=nr::VideoDecoder::Create(device.Get(),settings,decoder);
+        if(FAILED(hr)){finish(hr);return;}
+        nr::SwapChainOutput output;
+        hr=output.Initialize(device.Get(),window,settings.codec);
+        if(FAILED(hr)){finish(hr);return;}
+        init.set_value(S_OK);announced=true;
+        hr=await_peer(session);
+        if(FAILED(hr)){if(!session.stop)finish(hr);return;}
+        session.peer->RequestKeyframe();
+        auto last_open=std::chrono::steady_clock::now();
+        auto last_reset=last_open-10s;
+        auto reset_decoder=[&]() -> HRESULT {
+            if(std::chrono::steady_clock::now()-last_reset<1s)return MF_E_INVALID_STREAM_DATA;
+            last_reset=std::chrono::steady_clock::now();
+            session.peer->ResetReceive();
+            decoder.reset();
+            return nr::VideoDecoder::Create(device.Get(),settings,decoder);
+        };
+        while(session.Running() && IsWindow(window)) {
+            if(session.peer->IsOpen())last_open=std::chrono::steady_clock::now();
+            else if(std::chrono::steady_clock::now()-last_open>5s){finish(ConnectionLost);return;}
+            nr::EncodedAccessUnit packet;
+            if(!session.peer->Receive(packet,20ms))continue;
+            auto drain=[&]() -> HRESULT {
+                for(unsigned i=0;i<12;++i){
+                    session.failure_stage=2;
+                    nr::DecodedFrame frame;
+                    HRESULT decoded=decoder->Poll(frame);
+                    if(decoded==S_FALSE)return S_OK;
+                    if(FAILED(decoded))return decoded;
+                    session.failure_stage=3;
+                    if(frame.width!=settings.width || frame.height!=settings.height)
+                        return MF_E_INVALIDMEDIATYPE;
+                    NrViewport view{};
+                    {std::lock_guard lock(session.view_mutex);view=session.viewport;}
+                    session.failure_stage=4;
+                    auto rendered=output.Render(frame,view,settings.fps);
+                    if(FAILED(rendered))return rendered;
+                    if(rendered==S_OK)++session.processed;
+                }
+                return S_OK;
+            };
+            session.failure_stage=1;
+            hr=decoder->Submit(packet);
+            if(hr==S_FALSE){
+                hr=drain();
+                if(SUCCEEDED(hr))hr=decoder->Submit(packet);
+            }
+            if(hr==S_OK)hr=drain();
+            if(hr!=S_OK){
+                const auto original=hr;
+                session.last_error=original;
+                hr=reset_decoder();
+                if(FAILED(hr)){finish(FAILED(original)?original:hr);return;}
+            }
+        }
+        if(!session.stop)finish(ConnectionLost);
+    }catch(const std::bad_alloc&){finish(E_OUTOFMEMORY);}
+     catch(...){finish(E_FAIL);}
+}
+bool valid_settings(const NrMediaInfo& info) {
+    return info.width>=32 && info.height>=32 && info.width<=8192 && info.height<=8192 &&
+        !(info.width&1) && !(info.height&1) && info.fps>=1 && info.fps<=144 &&
+        info.bitrate>=1000000 && info.bitrate<=150000000 && info.audio<=1 && info.codec<=3;
+}
+}
+
+NR_API int32_t nr_media_host_open(const wchar_t* display,const char* local,const char* remote,
+    uint32_t fps,uint32_t bitrate,uint32_t audio,uint32_t codec,uint32_t cursorless,NrMedia** out,NrMediaInfo* info) {
+    if(!display || !local || !remote || !out || !info || fps<1 || fps>144 ||
+        bitrate<1000000 || bitrate>150000000 || audio>1 || codec>3||cursorless>1)return E_INVALIDARG;
+    *out=nullptr;*info={};
+    try{
+        auto session=std::make_unique<NrMedia>();
+        session->sender=true;session->info.audio=audio;session->info.codec=codec;session->info.cursorless=cursorless;
+        session->peer=nr::RtcPeer::Create(true,local,remote,audio!=0,static_cast<nr::VideoCodec>(codec));
+        std::promise<HRESULT> init;auto result=init.get_future();
+        session->worker=std::thread(host_worker,std::ref(*session),std::wstring(display),fps,bitrate,std::move(init));
+        auto hr=result.get();
+        if(FAILED(hr))return hr;
+        if(audio){
+            std::promise<int32_t> audio_init;auto ready=audio_init.get_future();
+            session->audio_worker=std::thread(nr::win::AudioWorker,std::ref(*session->peer),true,
+                std::ref(session->stop),std::ref(session->muted),std::ref(session->audio_counters),std::move(audio_init));
+            hr=ready.get();if(FAILED(hr))return hr;
+        }
+        *info=session->info;*out=session.release();return S_OK;
+    }catch(const std::bad_alloc&){return E_OUTOFMEMORY;}catch(...){return E_FAIL;}
+}
+
+NR_API int32_t nr_media_view_open(void* window,const char* local,const char* remote,
+    const NrMediaInfo* info,NrMedia** out) {
+    if(!window || !local || !remote || !info || !out || !valid_settings(*info))return E_INVALIDARG;
+    *out=nullptr;
+    try{
+        auto session=std::make_unique<NrMedia>();session->info=*info;
+        session->peer=nr::RtcPeer::Create(false,local,remote,info->audio!=0,static_cast<nr::VideoCodec>(info->codec));
+        std::promise<HRESULT> init;auto result=init.get_future();
+        session->worker=std::thread(view_worker,std::ref(*session),static_cast<HWND>(window),std::move(init));
+        auto hr=result.get();
+        if(FAILED(hr))return hr;
+        if(info->audio){
+            std::promise<int32_t> audio_init;auto ready=audio_init.get_future();
+            session->audio_worker=std::thread(nr::win::AudioWorker,std::ref(*session->peer),false,
+                std::ref(session->stop),std::ref(session->muted),std::ref(session->audio_counters),std::move(audio_init));
+            // Playback failure is isolated from video. The audio track remains
+            // negotiated but no audio device is written on failure.
+            (void)ready.get();
+        }
+        *out=session.release();return S_OK;
+    }catch(const std::bad_alloc&){return E_OUTOFMEMORY;}catch(...){return E_FAIL;}
+}
+
+NR_API int32_t nr_media_local_description(NrMedia* media,char* output,uint32_t capacity,uint32_t* written) {
+    if(!media || !output || !written || capacity<65536)return E_INVALIDARG;
+    *written=0;
+    try{
+        auto s=media->peer->LocalDescription(5s);
+        if(s.size()+1>capacity)return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        std::memcpy(output,s.data(),s.size());output[s.size()]=0;*written=static_cast<uint32_t>(s.size());
+        return S_OK;
+    }catch(const std::exception&){return InvalidSdp;}catch(...){return E_FAIL;}
+}
+NR_API int32_t nr_media_remote_description(NrMedia* media,const char* sdp,uint32_t length) {
+    if(!media || !sdp || !length || length>65536)return E_INVALIDARG;
+    try{
+        media->peer->SetRemoteDescription(std::string(sdp,length));return S_OK;
+    }catch(const std::exception&){return InvalidSdp;}catch(...){return E_FAIL;}
+}
+NR_API int32_t nr_media_stats(NrMedia* media,NrMediaStats* stats) {
+    if(!media || !stats)return E_INVALIDARG;
+    stats->error=media->error.load();
+    stats->state=FAILED(stats->error)||media->peer->Failed()?2u:(media->peer->IsOpen()?1u:0u);
+    stats->frames=media->peer->Frames();stats->bytes=media->peer->Bytes();
+    stats->dropped=media->peer->Drops();stats->processed=media->processed.load();
+    stats->failure_stage=media->failure_stage.load();stats->last_error=media->last_error.load();
+    return S_OK;
+}
+NR_API int32_t nr_media_viewport(NrMedia* media,const NrViewport* viewport) {
+    if(!media || !viewport || media->sender)return E_INVALIDARG;
+    std::lock_guard lock(media->view_mutex);media->viewport=*viewport;return S_OK;
+}
+NR_API int32_t nr_media_audio_probe(uint32_t capture){
+    return capture<=1&&nr::win::AudioAvailable(capture!=0)?S_OK:E_FAIL;
+}
+NR_API int32_t nr_media_audio_stats(NrMedia* media,NrAudioStats* stats){
+    if(!media||!stats)return E_INVALIDARG;
+    *stats={};if(!media->info.audio)return S_OK;
+    auto& c=media->audio_counters;stats->muted=media->muted?1:0;stats->error=c.error;
+    stats->packets=c.packets;stats->concealed=c.concealed;stats->dropped=c.dropped+media->peer->AudioDrops();
+    stats->state=stats->error?3u:media->peer->AudioOpen()&&c.Recent()?2u:1u;
+    return S_OK;
+}
+NR_API int32_t nr_media_audio_mute(NrMedia* media,uint32_t muted){
+    if(!media||media->sender||muted>1)return E_INVALIDARG;
+    media->muted=muted!=0;return S_OK;
+}
+NR_API void nr_media_close(NrMedia* media){delete media;}

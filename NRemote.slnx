@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/NRemote.Protocol/NRemote.Protocol.csproj" />
+    <Project Path="src/NRemote.Core/NRemote.Core.csproj" />
+    <Project Path="src/NRemote.Windows/NRemote.Windows.csproj" />
+    <Project Path="src/NRemote.App/NRemote.App.csproj" />
+    <Project Path="src/NRemote.DisplayGuard/NRemote.DisplayGuard.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/NRemote.Tests/NRemote.Tests.csproj" />
+    <Project Path="tests/NRemote.Portable.Tests/NRemote.Portable.Tests.csproj" />
+    <Project Path="tests/NRemote.Media.Tests/NRemote.Media.Tests.csproj" />
+  </Folder>
+</Solution>

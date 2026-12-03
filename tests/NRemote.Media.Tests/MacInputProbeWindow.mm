@@ -1,0 +1,287 @@
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <cmath>
+#include <memory>
+#include "../../src/NRemote.Mac.Native/UI/VideoView.h"
+
+// Test-only AppKit window, never linked into NRemote.app. Observe only our
+// own fixed probe events, not global input or the contents of other windows.
+@interface NRProbeView : NSView
+@property(nonatomic) int moves,downs,ups,wheel,keyDowns,keyUps;
+@end
+@implementation NRProbeView
+-(BOOL)acceptsFirstResponder{return YES;}
+-(BOOL)acceptsFirstMouse:(NSEvent*)event{(void)event;return YES;}
+-(void)mouseMoved:(NSEvent*)event{(void)event;++_moves;}
+-(void)mouseDown:(NSEvent*)event{(void)event;++_downs;}
+-(void)mouseUp:(NSEvent*)event{(void)event;++_ups;}
+-(void)scrollWheel:(NSEvent*)event{_wheel+=int(std::lround(event.deltaY));}
+-(void)keyDown:(NSEvent*)event{if(event.keyCode==105)++_keyDowns;}
+-(void)keyUp:(NSEvent*)event{if(event.keyCode==105)++_keyUps;}
+@end
+
+namespace {
+void main_sync(dispatch_block_t b){if(NSThread.isMainThread)b();else dispatch_sync(dispatch_get_main_queue(),b);}
+struct Probe {
+    NSWindow* __strong window=nil;
+    NRProbeView* __strong view=nil;
+    CGPoint target{},original{};
+    CGDirectDisplayID display=0;
+    CGRect bounds{};
+};
+bool pointer(CGPoint& p){
+    auto event=CGEventCreate(nullptr);if(!event)return false;
+    p=CGEventGetLocation(event);CFRelease(event);return true;
+}
+bool at_target(Probe& p){
+    CGPoint point{};return pointer(point)&&std::abs(point.x-p.target.x)<=0.5&&std::abs(point.y-p.target.y)<=0.5;
+}
+bool no_local_buttons(){
+    for(unsigned i=0;i<5;++i)if(CGEventSourceButtonState(kCGEventSourceStateHIDSystemState,CGMouseButton(i)))return false;
+    auto flags=CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState);
+    return !(flags&(kCGEventFlagMaskShift|kCGEventFlagMaskControl|kCGEventFlagMaskAlternate|kCGEventFlagMaskCommand));
+}
+bool focused(Probe& p){
+    return p.window.isVisible&&NSApp.isActive&&NSApp.keyWindow==p.window&&
+        p.window.firstResponder==p.view&&CGDisplayIsActive(p.display)&&
+        CGRectEqualToRect(CGDisplayBounds(p.display),p.bounds);
+}
+bool uncovered(Probe& p){
+    // Inspect window IDs and bounds only. No names, titles or pixels.
+    auto list=CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID);
+    if(!list)return false;
+    bool ok=false;
+    for(NSDictionary* w in (__bridge NSArray*)list){
+        CGRect bounds{};
+        if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge id)kCGWindowBounds],&bounds)||
+           !CGRectContainsPoint(bounds,p.target))continue;
+        ok=[w[(__bridge id)kCGWindowNumber] unsignedIntValue]==uint32_t(p.window.windowNumber);
+        break;
+    }
+    CFRelease(list);return ok;
+}
+}
+extern "C" {
+__attribute__((visibility("default"))) int nr_probe_open(uint32_t display,int32_t x,int32_t y,uint32_t width,uint32_t height,void** result){
+    if(!result||!width||!height)return -1;*result=nullptr;
+    __block int status=-2;
+    auto p=std::make_unique<Probe>();auto raw=p.get();
+    main_sync(^{
+        uint32_t count=0;
+        CGDirectDisplayID ids[32]{};
+        status=-10;
+        if(CGGetActiveDisplayList(32,ids,&count)!=kCGErrorSuccess||count!=1||ids[0]!=display||display!=CGMainDisplayID())return;
+        status=-11;
+        if(!(CGPreflightPostEventAccess()&&AXIsProcessTrusted())||!pointer(raw->original))return;
+        auto bounds=CGDisplayBounds(display);
+        status=-12;
+        if(bounds.size.width<640||bounds.size.height<480||x!=0||y!=0)return;
+        status=-13;
+        if(CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState,kCGAnyInputEventType)<1.2||
+           !no_local_buttons())return;
+        NSScreen* screen=NSScreen.mainScreen;
+        status=-14;
+        if(!screen||[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue]!=display)return;
+        raw->display=display;raw->bounds=bounds;
+        // The fixed protocol target is 400 physical pixels from each edge.
+        raw->target=CGPointMake(bounds.origin.x+400.0*bounds.size.width/width,
+                                bounds.origin.y+400.0*bounds.size.height/height);
+        auto center=NSMakePoint(screen.frame.origin.x+raw->target.x-bounds.origin.x,
+            NSMaxY(screen.frame)-(raw->target.y-bounds.origin.y));
+        auto rect=NSMakeRect(center.x-140,center.y-95,280,190);
+        status=-15;
+        if(!NSContainsRect(screen.visibleFrame,rect))return;
+        raw->window=[[NSWindow alloc]initWithContentRect:rect styleMask:NSWindowStyleMaskTitled
+            backing:NSBackingStoreBuffered defer:NO screen:screen];
+        raw->window.title=@"NRemote isolated input verification";
+        raw->window.releasedWhenClosed=NO;raw->window.acceptsMouseMovedEvents=YES;
+        raw->window.level=NSFloatingWindowLevel;
+        raw->view=[[NRProbeView alloc]initWithFrame:NSMakeRect(0,0,280,190)];
+        raw->window.contentView=raw->view;
+        [raw->window makeKeyAndOrderFront:nil];[raw->window makeFirstResponder:raw->view];
+        status=0;
+    });
+    if(status==0)*result=p.release();
+    return status;
+}
+__attribute__((visibility("default"))) int nr_probe_before(void* handle,int step){
+    if(!handle||step<0||step>5)return -1;
+    auto& p=*static_cast<Probe*>(handle);auto raw=&p;
+    __block int status=-2;
+    main_sync(^{
+        status=-21;if(!focused(*raw))return;
+        status=-22;if(!uncovered(*raw))return;
+        status=-23;if(!no_local_buttons())return;
+        if(step==0){
+            status=-24;
+            if(CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState,kCGAnyInputEventType)<1.2)return;
+        }else{status=-25;if(!at_target(*raw))return;}
+        status=-26;
+        if((step==0||step==3||step==5)&&CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState,105))return;
+        status=0;
+    });
+    return status;
+}
+__attribute__((visibility("default"))) int nr_probe_after(void* handle,int step){
+    if(!handle||step<0||step>6)return -1;
+    auto raw=static_cast<Probe*>(handle);
+    __block int status=0;
+    main_sync(^{
+        auto v=raw->view;
+        if(!focused(*raw)){status=-2;return;}
+        switch(step){
+            case 0:status=at_target(*raw)&&v.moves>0;break;
+            case 1:status=v.downs==1&&v.ups==1;break;
+            case 2:status=v.wheel!=0;break;
+            case 3:status=v.keyDowns==1;break;
+            case 4:status=v.keyUps==1&&!CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState,105);break;
+            case 5:status=v.keyDowns==2;break;
+            case 6:status=v.keyUps==2&&!CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState,105);break;
+        }
+    });
+    return status;
+}
+__attribute__((visibility("default"))) void nr_probe_close(void* handle){
+    if(!handle)return;
+    auto p=std::unique_ptr<Probe>(static_cast<Probe*>(handle));auto raw=p.get();
+    main_sync(^{
+        if(focused(*raw)&&at_target(*raw)&&uncovered(*raw)&&no_local_buttons())CGWarpMouseCursorPosition(raw->original);
+        [raw->window close];raw->window=nil;raw->view=nil;
+    });
+}
+}
+
+@interface NSObject (NRProbeChrome)
+-(void)setImmersiveLayout:(BOOL)enabled;
+@end
+extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_layout(NrMacVideoView* v){
+    if(!v)return -1;
+    __block int result=-2;
+    main_sync(^{
+        NSView* content=v->window.contentView;
+        NSView* bar=[v->delegate valueForKey:@"toolbarBar"];
+        if(!bar||v->status.hidden||bar.hidden)return;
+        [v->delegate setImmersiveLayout:YES];
+        [content layoutSubtreeIfNeeded];
+        auto full=[&](){
+            return NSEqualRects(v->surface.frame,content.bounds)&&
+                v->status.hidden&&v->width>0&&v->height>0;
+        };
+        if(full()&&bar.hidden){
+            bar.hidden=NO;[content layoutSubtreeIfNeeded];
+            if(full())result=0;
+        }
+        [v->delegate setImmersiveLayout:NO];
+        if(v->status.hidden||bar.hidden||NSHeight(v->surface.frame)>=NSHeight(content.bounds))result=-3;
+    });
+    return result;
+}
+extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_click(NrMacVideoView* v,int x,int y){
+    if(!v)return -1;
+    __block int result=-2;
+    main_sync(^{
+        if(!v->input||x<0||y<0||uint32_t(x)>=v->width||uint32_t(y)>=v->height)return;
+        // Build the test event from the surface frame in window coordinates,
+        // not by reversing the implementation under test. AppKit backing
+        // coordinates of a flipped view have a negative vertical origin.
+        const NSRect windowRect=[v->surface convertRect:v->surface.bounds toView:nil];
+        const double scale=v->window.backingScaleFactor;
+        auto point=NSMakePoint(NSMinX(windowRect)+(x+0.5)/scale,
+                               NSMaxY(windowRect)-(y+0.5)/scale);
+        // Deliver only to the test application's own video surface, never
+        // post a global mouse event on the controller machine.
+        for(auto type:{NSEventTypeMouseMoved,NSEventTypeLeftMouseDown,NSEventTypeLeftMouseUp}){
+            NSEvent* event=[NSEvent mouseEventWithType:type location:point modifierFlags:0
+                timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:v->window.windowNumber
+                context:nil eventNumber:0 clickCount:1 pressure:1];
+            if(type==NSEventTypeMouseMoved)[v->surface mouseMoved:event];
+            else if(type==NSEventTypeLeftMouseDown)[v->surface mouseDown:event];
+            else [v->surface mouseUp:event];
+        }
+        result=0;
+    });
+    return result;
+}
+
+extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_presented(NrMacVideoView* v,const NrMacViewport* expected){
+    if(!v||!expected)return -1;
+    NrMacViewport actual{};
+    return v->presentation->Displayed(actual)&&std::memcmp(&actual,expected,sizeof(actual))==0?1:0;
+}
+
+extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_fullscreen(NrMacVideoView* v,int action){
+    if(!v)return -1;
+    __block int result=0;
+    main_sync(^{
+        BOOL full=(v->window.styleMask&NSWindowStyleMaskFullScreen)!=0;
+        if(action<0){
+            NSButton* button=[v->delegate valueForKey:@"full"];
+            result=full&&[button.title isEqualToString:@"退出全屏"]?1:!full&&[button.title isEqualToString:@"全屏"]?0:2;
+        }else if(full!=(action!=0))[v->window toggleFullScreen:nil];
+    });
+    return result;
+}
+// Only capture this verification program's own viewer. The Windows sender
+// supplies a blank isolated probe window and a standard crosshair cursor.
+// No captured images are stored; return only the measured crosshair error.
+extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_cursor(NrMacVideoView* v,int x,int y,int* dx,int* dy,int clean){
+    if(!v||!dx||!dy||!CGPreflightScreenCaptureAccess())return -1;
+    if(@available(macOS 14.0,*)){
+        __block CGWindowID id=0;
+        __block int w=0,h=0,px=0,py=0;
+        main_sync(^{
+            if(!v->window.visible)return;
+            const NSRect f=v->window.frame,b=v->surface.bounds;
+            const double scale=v->window.backingScaleFactor;
+            auto local=NSMakePoint(NSMinX(b)+(x+0.5)*NSWidth(b)/v->width,
+                                   NSMinY(b)+(y+0.5)*NSHeight(b)/v->height);
+            auto p=[v->window convertPointToScreen:[v->surface convertPoint:local toView:nil]];
+            id=CGWindowID(v->window.windowNumber);w=int(std::round(NSWidth(f)*scale));h=int(std::round(NSHeight(f)*scale));
+            px=int(std::floor((p.x-NSMinX(f))*scale));py=int(std::floor((NSMaxY(f)-p.y)*scale));
+        });
+        if(!id||w<=0||h<=0)return -2;
+        auto ready=dispatch_semaphore_create(0);
+        __block SCWindow* target=nil;
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+            completionHandler:^(SCShareableContent* content,NSError* error){
+                if(!error)for(SCWindow* window in content.windows)if(window.windowID==id){target=window;break;}
+                dispatch_semaphore_signal(ready);
+            }];
+        if(dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC))||!target)return -3;
+        auto filter=[[SCContentFilter alloc]initWithDesktopIndependentWindow:target];
+        auto config=[SCStreamConfiguration new];config.width=w;config.height=h;config.showsCursor=NO;config.ignoreShadowsSingleWindow=YES;
+        auto captured=dispatch_semaphore_create(0);
+        __block NSBitmapImageRep* image=nil;
+        [SCScreenshotManager captureImageWithFilter:filter configuration:config completionHandler:^(CGImageRef frame,NSError* error){
+            if(frame&&!error)image=[[NSBitmapImageRep alloc]initWithCGImage:frame];
+            dispatch_semaphore_signal(captured);
+        }];
+        if(dispatch_semaphore_wait(captured,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC))||!image)return -4;
+        if(image.pixelsWide!=w||image.pixelsHigh!=h)return -5;
+        // Crosshair is dark on the probe's uniform white client surface.
+        // Include enough of the cursor to detect a genuine displacement.
+        constexpr int radius=36;
+        int left=w,right=-1,top=h,bottom=-1,count=0,white=0;
+        for(int y0=std::max(0,py-radius);y0<=std::min(h-1,py+radius);++y0)
+            for(int x0=std::max(0,px-radius);x0<=std::min(w-1,px+radius);++x0){
+                NSColor* c=[[image colorAtX:x0 y:y0] colorUsingColorSpace:NSColorSpace.deviceRGBColorSpace];
+                if(!c)continue;
+                if(c.redComponent>0.78&&c.greenComponent>0.78&&c.blueComponent>0.78)++white;
+                if(c.redComponent<0.30&&c.greenComponent<0.30&&c.blueComponent<0.30){
+                    left=std::min(left,x0);right=std::max(right,x0);top=std::min(top,y0);bottom=std::max(bottom,y0);++count;
+                }
+            }
+        if(clean){
+            fprintf(stderr,"Cursorless sample white=%d dark=%d at %d,%d\n",white,count,px,py);
+            return white>(2*radius+1)*(2*radius+1)*0.95&&count==0?0:-8;
+        }
+        if(count<5||white<radius*radius||left==px-radius||right==px+radius||top==py-radius||bottom==py+radius){
+            fprintf(stderr,"Cursor sample image %dx%d target %d,%d: white=%d dark=%d bounds=%d,%d,%d,%d\n",w,h,px,py,white,count,left,top,right,bottom);
+            return -6;
+        }
+        *dx=(left+right)/2-px;*dy=(top+bottom)/2-py;
+        return 0;
+    }
+    return -7;
+}

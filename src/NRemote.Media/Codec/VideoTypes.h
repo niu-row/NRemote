@@ -1,0 +1,20 @@
+#pragma once
+#include <cstdint>
+#include <vector>
+
+namespace nr {
+enum class VideoCodec : uint32_t { H264Main=0, HevcMain=1, Hevc444=2, HevcHdr10=3 };
+inline constexpr bool IsHevc(VideoCodec codec) noexcept { return codec==VideoCodec::HevcMain||codec==VideoCodec::Hevc444||codec==VideoCodec::HevcHdr10; }
+inline constexpr bool Is444(VideoCodec codec) noexcept { return codec==VideoCodec::Hevc444; }
+inline constexpr bool IsHdr(VideoCodec codec) noexcept { return codec==VideoCodec::HevcHdr10; }
+struct EncodedAccessUnit {
+    std::vector<uint8_t> annex_b;
+    int64_t pts_100ns = 0;
+    bool keyframe = false;
+};
+
+struct EncoderSettings {
+    uint32_t width, height, fps, bitrate;
+    VideoCodec codec=VideoCodec::H264Main;
+};
+}

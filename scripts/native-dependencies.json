@@ -1,0 +1,20 @@
+[
+  {
+    "name": "mbedtls",
+    "url": "https://github.com/Mbed-TLS/mbedtls.git",
+    "tag": "mbedtls-3.6.8",
+    "commit": "82e69999f91126589a28b70dd75b69fbcabe2711"
+  },
+  {
+    "name": "libdatachannel",
+    "url": "https://github.com/paullouisageneau/libdatachannel.git",
+    "tag": "v0.25.0",
+    "commit": "af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc"
+  },
+  {
+    "name": "opus",
+    "url": "https://github.com/xiph/opus.git",
+    "tag": "v1.6.1",
+    "commit": "22244de5a79bd1d6d623c32e72bf1954b56235be"
+  }
+]

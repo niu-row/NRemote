@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <PlatformTarget>x64</PlatformTarget>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../NRemote.Windows/NRemote.Windows.csproj" />
+    <None Include="../../artifacts/native/$(Configuration)/NRemote.Native.dll" Link="NRemote.Native.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../artifacts/native/$(Configuration)/NRemote.Native.dll')" />
+    <None Include="../../artifacts/native/$(Configuration)/avcodec-62.dll" Link="avcodec-62.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../artifacts/native/$(Configuration)/avcodec-62.dll')" />
+    <None Include="../../artifacts/native/$(Configuration)/avutil-60.dll" Link="avutil-60.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../artifacts/native/$(Configuration)/avutil-60.dll')" />
+    <None Include="../../artifacts/native/$(Configuration)/datachannel.dll" Link="datachannel.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../artifacts/native/$(Configuration)/datachannel.dll')" />
+  </ItemGroup>
+</Project>

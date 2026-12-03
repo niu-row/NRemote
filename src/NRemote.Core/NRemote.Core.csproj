@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="../NRemote.Protocol/NRemote.Protocol.csproj" />
+
+  </ItemGroup>
+  <ItemGroup><InternalsVisibleTo Include="NRemote.Portable.Tests" /></ItemGroup>
+</Project>

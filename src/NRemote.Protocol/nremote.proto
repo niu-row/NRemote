@@ -1,0 +1,219 @@
+syntax = "proto3";
+package nremote.v1;
+option csharp_namespace = "NRemote.Protocol";
+
+// Discovery is untrusted; identity is authenticated by TLS and explicit pairing.
+message Discovery {
+  uint32 version = 1;
+  bytes device_id = 2; // SHA-256 of certificate DER
+  string name = 3;
+  uint32 control_port = 4;
+  bool query = 5;
+}
+message Hello {
+  uint32 version = 1;
+  string name = 2;
+  bool pairing_allowed = 3;
+  bytes challenge = 4;
+  bytes resume_token = 5; // Authenticated, short-lived continuation of an unexpectedly lost session.
+}
+message Decision {
+  bool accepted = 1;
+  string reason = 2;
+}
+message DisplayMode {
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 refresh_millihz = 3;
+}
+// Native desktop layout, not a video magnification factor.
+message SystemScale {
+  DisplayMode mode = 1;
+  uint32 dpi_percent = 2;
+  uint32 logical_width = 3;
+  uint32 logical_height = 4;
+}
+message Display {
+  string id = 1;
+  string name = 2;
+  sint32 x = 3;
+  sint32 y = 4;
+  DisplayMode current = 5;
+  repeated DisplayMode modes = 6;
+  uint32 dpi_x = 7;
+  uint32 dpi_y = 8;
+  bool primary = 9;
+  bool can_change_mode = 10;
+  bool can_change_dpi = 11;
+  bool managed_virtual = 12;
+  bool hevc_main = 13; // Hardware encoder on this display's adapter.
+  bool hevc_444 = 14; // Full-resolution chroma, 10-bit HEVC SDR.
+  bool hevc_hdr10 = 15; // Native HDR capture, PQ/BT.2020.
+  repeated SystemScale scales = 16;
+  bool scale_uses_modes = 17; // Quartz HiDPI selects a native backing/logical mode.
+}
+message Capabilities {
+  repeated Display displays = 1;
+  bool desktop_streaming = 2;
+  bool virtual_display = 3;
+  bool dpi_change = 4;
+  string host_os = 5;
+  bool display_configuration = 6;
+  bool clipboard_text = 7;
+  bytes file_session_token = 8; // Private, random capability on approved TLS control session.
+  bool system_audio = 9;
+  bytes resume_token = 10; // Private control capability; never exposed in UI state.
+}
+message Heartbeat { uint64 nonce = 1; }
+message Close { string reason = 1; }
+message Envelope {
+  oneof payload {
+    Hello hello = 1;
+    Decision decision = 2;
+    Capabilities capabilities = 3;
+    Heartbeat ping = 4;
+    Heartbeat pong = 5;
+    Close close = 6;
+    DesktopStart desktop_start = 7;
+    DesktopOffer desktop_offer = 8;
+    DesktopAnswer desktop_answer = 9;
+    DesktopStop desktop_stop = 10;
+    InputBatch input_batch = 11;
+    DesktopResize desktop_resize = 12;
+    ClipboardExchange clipboard_exchange = 13;
+    ClipboardResult clipboard_result = 14;
+    FileOpen file_open = 15;
+    FileOffer file_offer = 16;
+    FileDigest file_digest = 17;
+    CursorQuery cursor_query = 18;
+    CursorState cursor_state = 19;
+  }
+}
+
+enum VideoCodec {
+  H264_MAIN = 0;
+  HEVC_MAIN = 1;
+  HEVC_444 = 2;
+  HEVC_HDR10 = 3;
+}
+message DesktopStart {
+  string display_id = 1;
+  uint32 fps = 2;
+  uint32 bitrate = 3;
+  bool request_input = 4;
+  DisplayIntent display_intent = 5;
+  bool request_clipboard = 6;
+  bool request_audio = 7;
+  VideoCodec codec = 8;
+  bool request_scale = 9; // Explicit permission for live system scale changes.
+  bool request_separate_cursor = 10; // Cursor-excluding capture with separate pointer state.
+}
+message DesktopOffer {
+  bool accepted = 1;
+  string reason = 2;
+  Display display = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 fps = 6;
+  uint32 bitrate = 7;
+  bool input_granted = 8;
+  string sdp = 9;
+  bool virtual_display_used = 10;
+  bool configuration_applied = 11;
+  bool dynamic_follow = 12;
+  uint32 generation = 13;
+  bool clipboard_granted = 14;
+  bool audio_granted = 15;
+  VideoCodec codec = 16;
+  bool scale_granted = 17;
+  bool separate_cursor = 18;
+}
+message DesktopAnswer { string sdp = 1; uint32 generation = 2; }
+message DesktopStop {}
+enum InputKind {
+  INPUT_UNSPECIFIED = 0;
+  INPUT_MOVE = 1;
+  INPUT_BUTTON = 2;
+  INPUT_WHEEL = 3;
+  INPUT_KEY = 4;
+  INPUT_RELEASE_ALL = 5;
+}
+message InputEvent {
+  InputKind kind = 1;
+  sint32 x = 2;
+  sint32 y = 3;
+  uint32 code = 4; // Mouse 1/2/3/4/5 or keyboard scan code.
+  bool down = 5;
+  bool extended = 6;
+  sint32 wheel = 7;
+}
+message InputBatch { repeated InputEvent events = 1; uint32 generation = 2; }
+message CursorQuery { uint32 generation = 1; uint64 known_shape = 2; }
+message CursorState {
+  uint32 generation = 1;
+  bool visible = 2;
+  bool on_display = 3;
+  sint32 x = 4;
+  sint32 y = 5;
+  uint64 shape = 6;
+  uint32 width = 7;
+  uint32 height = 8;
+  uint32 hotspot_x = 9;
+  uint32 hotspot_y = 10;
+  bytes rgba = 11; // Straight-alpha RGBA; present only for a new shape.
+}
+
+enum DisplayResolutionPolicy {
+  RESOLUTION_KEEP_REMOTE = 0;
+  RESOLUTION_FOLLOW_CONTROLLER = 1;
+  RESOLUTION_FOLLOW_VIEWPORT = 2;
+  RESOLUTION_CUSTOM = 3;
+  RESOLUTION_VIRTUAL_EXTENSION = 4;
+}
+message DisplayIntent {
+  DisplayResolutionPolicy policy = 1;
+  DisplayMode mode = 2; // Physical desktop mode, not the video stream frame size.
+  uint32 dpi_percent = 3; // 0 preserves the current scale.
+  bool allow_super_screen = 4;
+  bool dynamic_follow = 5;
+  bool follow_dpi = 6;
+}
+message DesktopResize {
+  DisplayMode mode = 1;
+  uint32 dpi_percent = 2;
+  uint32 generation = 3; // Current media generation; next offer advances it.
+  bool system_scale = 4; // Select an advertised native layout, not automatic resolution follow.
+}
+// Explicit, generation-scoped clipboard operations on the authenticated
+// control channel. UTF-8 is validated strictly; no rich or file payloads.
+message ClipboardExchange {
+  uint32 generation = 1;
+  bool read = 2;
+  bytes utf8_text = 3;
+}
+message ClipboardResult {
+  bool accepted = 1;
+  bytes utf8_text = 2;
+  string reason = 3;
+}
+
+// Secondary TLS connection to the same listener, authenticated separately.
+enum FileDirection {
+  FILE_UNSPECIFIED = 0;
+  FILE_UPLOAD = 1;
+  FILE_DOWNLOAD = 2;
+}
+message FileOpen {
+  bytes token = 1;
+  FileDirection direction = 2;
+}
+message FileManifest {
+  string name = 1; // Portable basename only, never a path.
+  uint64 size = 2;
+}
+message FileOffer {
+  bool accepted = 1;
+  FileManifest manifest = 2;
+  string reason = 3;
+}
+message FileDigest { bytes sha256 = 1; }
