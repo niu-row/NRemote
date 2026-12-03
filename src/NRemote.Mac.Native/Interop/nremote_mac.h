@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "../../NRemote.Media/Timing/MediaTimingTypes.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -101,6 +102,7 @@ NR_MAC_API int32_t nr_mac_media_view(NrMacVideoView* view,const char* local,cons
 NR_MAC_API int32_t nr_mac_media_local(NrMacMedia* media,char* output,uint32_t capacity,uint32_t* written);
 NR_MAC_API int32_t nr_mac_media_remote(NrMacMedia* media,const char* sdp,uint32_t length);
 NR_MAC_API int32_t nr_mac_media_stats(NrMacMedia* media,NrMacMediaStats* stats);
+NR_MAC_API int32_t nr_mac_media_timing(NrMacMedia* media,NrMediaTiming* timing);
 NR_MAC_API int32_t nr_mac_media_viewport(NrMacMedia* media,const NrMacViewport* viewport);
 NR_MAC_API uint32_t nr_mac_media_codec(uint32_t encode,uint32_t codec,uint32_t width,uint32_t height,uint32_t display);
 NR_MAC_API int32_t nr_mac_media_audio_probe(uint32_t capture);

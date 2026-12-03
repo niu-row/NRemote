@@ -36,7 +36,12 @@ internal sealed class SuperProbeSession(IHostDesktopSession inner, Action<Deskto
         try
         {
             _window?.RestoreCursor();
-            await inner.DisposeAsync();
+            try
+            {
+                if(inner is NRemote.Windows.WindowsDesktopSession windows)
+                    Console.WriteLine("HOST TIMING "+windows.Timing().SenderSummary);
+            }
+            finally { await inner.DisposeAsync(); }
             if(inputProbe&&_step==InputProbeScript.Count)
             {
                 _window!.VerifyReleased();

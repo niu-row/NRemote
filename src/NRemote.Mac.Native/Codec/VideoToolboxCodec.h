@@ -45,11 +45,11 @@ public:
     Decoder(const Decoder&)=delete;
     Decoder& operator=(const Decoder&)=delete;
     bool Submit(const EncodedAccessUnit& packet);
-    CVPixelBufferRef Take(); // caller owns the returned reference
+    CVPixelBufferRef Take(int64_t* pts=nullptr); // caller owns the returned reference
     int Error()const noexcept{return error_.load();}
 private:
     static void Callback(void*,void*,OSStatus,VTDecodeInfoFlags,CVImageBufferRef,CMTime,CMTime);
-    void Output(OSStatus,CVImageBufferRef);
+    void Output(OSStatus,CVImageBufferRef,CMTime);
     void Rebuild();
     void Close() noexcept;
     EncoderSettings settings_{};
@@ -58,6 +58,7 @@ private:
     std::vector<uint8_t> vps_,sps_,pps_;
     std::mutex mutex_;
     CVPixelBufferRef latest_=nullptr;
+    int64_t latest_pts_=0;
     std::atomic<int> error_{0};
 };
 }

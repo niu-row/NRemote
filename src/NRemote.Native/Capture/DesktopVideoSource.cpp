@@ -49,7 +49,8 @@ DesktopVideoSource::~DesktopVideoSource() {
     if(capture_)nr_capture_close(capture_);
 }
 
-HRESULT DesktopVideoSource::SubmitFrame(int64_t pts_100ns,bool force_idr,uint32_t timeout) {
+HRESULT DesktopVideoSource::SubmitFrame(int64_t pts_100ns,bool force_idr,uint32_t timeout,MediaTiming* timing) {
+    const auto capture_start=MediaClock::now();
     NrFrame info{};
     HRESULT hr=nr_capture_next(capture_,timeout,&info);
     if(FAILED(hr))return hr;
@@ -65,6 +66,7 @@ HRESULT DesktopVideoSource::SubmitFrame(int64_t pts_100ns,bool force_idr,uint32_
         if(current.Get()!=device_.Get())return MF_E_TRANSFORM_STREAM_CHANGE;
     }
     // Unchanged desktops can repeat the last texture; no raw frame queue or readback.
+    if(timing)timing->Observe(MediaStage::Capture,capture_start);
     return encoder_->Submit(frame_.Get(),pts_100ns,force_idr);
 }
 

@@ -14,6 +14,7 @@ constexpr size_t MaxSdp = 64 * 1024;
 constexpr size_t MaxFrame = 16 * 1024 * 1024;
 constexpr size_t MaxQueueBytes = 24 * 1024 * 1024;
 constexpr size_t MaxQueueFrames = 6;
+constexpr auto MaxQueueAge = 100ms;
 constexpr auto H264Profile = "profile-level-id=4d0034;packetization-mode=1;level-asymmetry-allowed=1";
 
 const char* HevcProfile(VideoCodec codec) noexcept {
@@ -278,6 +279,7 @@ bool RtcPeer::Send(const EncodedAccessUnit& packet) {
 void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
     if(closed_ || sender_ || data.empty() || data.size()>MaxFrame) { ++drops_;return; }
     EncodedAccessUnit packet;
+    packet.received_at=std::chrono::steady_clock::now();
     packet.annex_b.resize(data.size());
     std::memcpy(packet.annex_b.data(),data.data(),data.size());
     packet.keyframe=RandomAccess(codec_,packet.annex_b);
@@ -287,7 +289,8 @@ void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
         if(closed_)return;
         if(!have_timestamp_) {first_timestamp_=info.timestamp;have_timestamp_=true;}
         packet.pts_100ns=static_cast<int64_t>(static_cast<uint32_t>(info.timestamp-first_timestamp_))*10000000/90000;
-        if(frames_queue_.size()>=MaxQueueFrames || queued_bytes_+data.size()>MaxQueueBytes) {
+        if(frames_queue_.size()>=MaxQueueFrames || queued_bytes_+data.size()>MaxQueueBytes ||
+            (!frames_queue_.empty()&&std::chrono::steady_clock::now()-frames_queue_.front().received_at>MaxQueueAge)) {
             drops_+=frames_queue_.size();frames_queue_.clear();queued_bytes_=0;waiting_for_idr_=true;
             request=true;
         }
@@ -308,6 +311,12 @@ bool RtcPeer::Receive(EncodedAccessUnit& packet,std::chrono::milliseconds timeou
     std::unique_lock lock(mutex_);
     cv_.wait_for(lock,timeout,[&]{return !frames_queue_.empty() || closed_ || failed_;});
     if(frames_queue_.empty())return false;
+    if(std::chrono::steady_clock::now()-frames_queue_.front().received_at>MaxQueueAge){
+        // Never jump across compressed reference frames. Discard the stale
+        // dependency chain and wait for a fresh random-access unit.
+        drops_+=frames_queue_.size();frames_queue_.clear();queued_bytes_=0;waiting_for_idr_=true;
+        lock.unlock();RequestKeyframe();return false;
+    }
     packet=std::move(frames_queue_.front());
     queued_bytes_-=packet.annex_b.size();frames_queue_.pop_front();
     return true;

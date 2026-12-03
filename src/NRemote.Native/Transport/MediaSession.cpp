@@ -1,6 +1,7 @@
 #include "../../NRemote.Media/Transport/RtcPeer.h"
 #include "../../NRemote.Media/Codec/VideoBitstream.h"
 #include "../../NRemote.Media/Timing/FramePacer.h"
+#include "../../NRemote.Media/Timing/MediaTiming.h"
 #include "../Capture/DesktopVideoSource.h"
 #include "../Audio/WasapiAudio.h"
 #include "../Codec/VideoDecoder.h"
@@ -49,6 +50,7 @@ struct NrMedia {
     std::atomic<bool> stop{false};
     std::atomic<HRESULT> error{S_OK};
     std::atomic<uint64_t> processed{0};
+    nr::MediaTiming timing;
     std::atomic<uint32_t> failure_stage{0};
     std::atomic<HRESULT> last_error{S_OK};
     std::mutex view_mutex;
@@ -92,6 +94,7 @@ void host_worker(NrMedia& session,std::wstring display,uint32_t fps,uint32_t bit
         auto start=std::chrono::steady_clock::now();
         auto last_open=start;
         nr::FramePacer pacer(settings.fps,start);
+        nr::EncodeTiming encode_timing;
         MediaWait wait;
         bool idr=true;
         while(session.Running()) {
@@ -107,7 +110,10 @@ void host_worker(NrMedia& session,std::wstring display,uint32_t fps,uint32_t bit
                 hr=source->Poll(packet);
                 if(hr==S_FALSE)break;
                 if(FAILED(hr)){finish(hr);return;}
+                encode_timing.Output(packet.pts_100ns,session.timing);
+                const auto sent=nr::MediaClock::now();
                 if(!session.peer->Send(packet))idr=true;
+                session.timing.Observe(nr::MediaStage::Send,sent);
                 ++session.processed;
             }
             now=std::chrono::steady_clock::now();
@@ -115,9 +121,10 @@ void host_worker(NrMedia& session,std::wstring display,uint32_t fps,uint32_t bit
                 idr=idr || session.peer->TakeKeyframeRequest();
                 const auto ticks=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count()/100;
                 session.failure_stage=1;
-                hr=source->SubmitFrame(ticks,idr,0);
+                const auto source_start=nr::MediaClock::now();
+                hr=source->SubmitFrame(ticks,idr,0,&session.timing);
                 if(FAILED(hr)){finish(hr);return;}
-                if(hr==S_OK)idr=false;
+                if(hr==S_OK){idr=false;encode_timing.Accepted(ticks,source_start);}
             }
             wait.PollDelay();
         }
@@ -162,6 +169,8 @@ void view_worker(NrMedia& session,HWND window,std::promise<HRESULT> init) noexce
             else if(std::chrono::steady_clock::now()-last_open>5s){finish(ConnectionLost);return;}
             nr::EncodedAccessUnit packet;
             if(!session.peer->Receive(packet,20ms))continue;
+            session.timing.Observe(nr::MediaStage::ReceiveQueue,packet.received_at);
+            const auto decode_start=nr::MediaClock::now();
             auto drain=[&]() -> HRESULT {
                 for(unsigned i=0;i<12;++i){
                     session.failure_stage=2;
@@ -175,7 +184,9 @@ void view_worker(NrMedia& session,HWND window,std::promise<HRESULT> init) noexce
                     NrViewport view{};
                     {std::lock_guard lock(session.view_mutex);view=session.viewport;}
                     session.failure_stage=4;
+                    const auto present_start=nr::MediaClock::now();
                     auto rendered=output.Render(frame,view,settings.fps);
+                    if(rendered==S_OK)session.timing.Observe(nr::MediaStage::Present,present_start);
                     if(FAILED(rendered))return rendered;
                     if(rendered==S_OK)++session.processed;
                 }
@@ -183,6 +194,7 @@ void view_worker(NrMedia& session,HWND window,std::promise<HRESULT> init) noexce
             };
             session.failure_stage=1;
             hr=decoder->Submit(packet);
+            session.timing.Observe(nr::MediaStage::Decode,decode_start);
             if(hr==S_FALSE){
                 hr=drain();
                 if(SUCCEEDED(hr))hr=decoder->Submit(packet);
@@ -276,6 +288,10 @@ NR_API int32_t nr_media_stats(NrMedia* media,NrMediaStats* stats) {
     stats->dropped=media->peer->Drops();stats->processed=media->processed.load();
     stats->failure_stage=media->failure_stage.load();stats->last_error=media->last_error.load();
     return S_OK;
+}
+NR_API int32_t nr_media_timing(NrMedia* media,NrMediaTiming* timing){
+    if(!media||!timing)return E_INVALIDARG;
+    *timing=media->timing.Snapshot();return S_OK;
 }
 NR_API int32_t nr_media_viewport(NrMedia* media,const NrViewport* viewport) {
     if(!media || !viewport || media->sender)return E_INVALIDARG;

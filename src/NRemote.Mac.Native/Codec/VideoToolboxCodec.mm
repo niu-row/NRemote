@@ -221,15 +221,15 @@ bool Decoder::Submit(const EncodedAccessUnit& packet){
         return error_.load()==0;
     }catch(...){error_=-1;return false;}
 }
-void Decoder::Callback(void* context,void*,OSStatus status,VTDecodeInfoFlags,CVImageBufferRef image,CMTime,CMTime){
-    static_cast<Decoder*>(context)->Output(status,image);
+void Decoder::Callback(void* context,void*,OSStatus status,VTDecodeInfoFlags,CVImageBufferRef image,CMTime pts,CMTime){
+    static_cast<Decoder*>(context)->Output(status,image,pts);
 }
-void Decoder::Output(OSStatus status,CVImageBufferRef image){
+void Decoder::Output(OSStatus status,CVImageBufferRef image,CMTime pts){
     if(status!=noErr){error_=status;return;}if(!image)return;
     if(CVPixelBufferGetPixelFormatType(image)!=DecodeFormat(settings_.codec)||(IsHdr(settings_.codec)&&!HdrImage(image))){error_=-3;return;}
     size_t w=CVPixelBufferGetWidth(image),h=CVPixelBufferGetHeight(image);
     if(w<settings_.width||h<settings_.height||w>((settings_.width+15)&~15u)||h>((settings_.height+15)&~15u)){error_=-2;return;}
-    std::lock_guard lock(mutex_);if(latest_)CVPixelBufferRelease(latest_);latest_=CVPixelBufferRetain(image);
+    std::lock_guard lock(mutex_);if(latest_)CVPixelBufferRelease(latest_);latest_=CVPixelBufferRetain(image);latest_pts_=CMTIME_IS_NUMERIC(pts)?CMTimeConvertScale(pts,10000000,kCMTimeRoundingMethod_Default).value:INT64_MIN;
 }
-CVPixelBufferRef Decoder::Take(){std::lock_guard lock(mutex_);auto result=latest_;latest_=nullptr;return result;}
+CVPixelBufferRef Decoder::Take(int64_t* pts){std::lock_guard lock(mutex_);auto result=latest_;if(pts)*pts=latest_pts_;latest_=nullptr;return result;}
 }

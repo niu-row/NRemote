@@ -285,3 +285,9 @@ extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_cursor(NrM
     }
     return -7;
 }
+
+extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_vsync(NrMacVideoView* v,int sync){
+    if(!v)return -1;
+    main_sync(^{v->layer.displaySyncEnabled=sync!=0;});
+    return 0;
+}

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <vector>
+#include <chrono>
 
 namespace nr {
 enum class VideoCodec : uint32_t { H264Main=0, HevcMain=1, Hevc444=2, HevcHdr10=3 };
@@ -11,6 +12,7 @@ struct EncodedAccessUnit {
     std::vector<uint8_t> annex_b;
     int64_t pts_100ns = 0;
     bool keyframe = false;
+    std::chrono::steady_clock::time_point received_at{}; // Local receive callback, not RTP time.
 };
 
 struct EncoderSettings {

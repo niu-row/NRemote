@@ -46,6 +46,7 @@ internal sealed class RemoteViewer : IDisposable
     private long _lastLayout=Stopwatch.GetTimestamp(),_lastFollow,_lastStats;
     private ulong _previousFrames,_previousBytes;
     private string _notice="";
+    private double _lastInputAckMs;
     private int _closing;
 
     public RemoteViewer(ControlSession session,string display,uint fps,uint bitrate,bool input,ResolutionPolicy policy,bool dpi,bool super,CancellationToken ct,bool requestClipboard=false,bool requestAudio=false,VideoCodec codec=VideoCodec.H264Main,bool requestScale=false,Action? ready=null)
@@ -172,7 +173,10 @@ internal sealed class RemoteViewer : IDisposable
                     var fps=(stats.Processed-_previousFrames)/elapsed;
                     var mbps=(stats.Bytes-_previousBytes)*8/elapsed/1_000_000;
                     _previousFrames=stats.Processed;_previousBytes=stats.Bytes;_lastStats=Stopwatch.GetTimestamp();
-                    MacUi.VideoStatus(_view,stats.Open?$"{(_offer.InputGranted?"键鼠已授权":"仅观看")} · {_offer.Width}×{_offer.Height} · {VideoQuality.Label(_offer.Codec)}{(_offer.SeparateCursor?" · 即时光标":"")} · {fps:0.0} FPS · {mbps:0.0} Mbps · 丢弃 {stats.Dropped} 帧"+_notice+_clipboardNotice+audio.Status:"正在建立加密媒体通道...");
+                    var timing=_media!.Timing();
+                    var pipeline=timing.ArrivalToPresent.Count==0?"":$" · 接收至呈现 {timing.ArrivalToPresent.MeanMs:0.0}ms";
+                    if(_lastInputAckMs>0)pipeline+=$" · 输入确认 {_lastInputAckMs:0.0}ms";
+                    MacUi.VideoStatus(_view,stats.Open?$"{(_offer.InputGranted?"键鼠已授权":"仅观看")} · {_offer.Width}×{_offer.Height} · {VideoQuality.Label(_offer.Codec)}{(_offer.SeparateCursor?" · 即时光标":"")} · {fps:0.0} FPS · {mbps:0.0} Mbps · 丢弃 {stats.Dropped} 帧"+pipeline+_notice+_clipboardNotice+audio.Status:"正在建立加密媒体通道...");
                 }
                 // Input wakes this loop immediately; only background maintenance
                 // uses the 16 ms deadline. Preserve serialized TLS ordering.
@@ -215,7 +219,7 @@ internal sealed class RemoteViewer : IDisposable
             {
                 if(_scaleReady&&_offer?.ScaleGranted==true&&e.Code==_offer.Generation&&e.Value>=0&&e.Value<_offer.Display.Scales.Count)
                 {
-                    if(batch.Events.Count>0)await _session.SendInputAsync(batch,ct);
+                    if(batch.Events.Count>0)await SendInputAsync(batch,ct);
                     await FollowAsync(ct,_offer.Display.Scales[e.Value].Clone());
                     return; // Do not send prior-generation queued events.
                 }
@@ -228,7 +232,7 @@ internal sealed class RemoteViewer : IDisposable
             }
             if(e.Kind==11)
             {
-                if(batch.Events.Count>0){await _session.SendInputAsync(batch,ct);batch=new();}
+                if(batch.Events.Count>0){await SendInputAsync(batch,ct);batch=new();}
                 if(_clipboardReady)await TransferClipboardAsync(e.Value!=0,ct);
                 continue;
             }
@@ -253,7 +257,7 @@ internal sealed class RemoteViewer : IDisposable
                 else if(action is {Kind:InputKind.InputButton,Down:false})batch.Events.Add(action);
             }
             if(batch.Events.Count>=DesktopProtocol.MaxInputEvents-1)
-            {await _session.SendInputAsync(batch,ct);batch=new();}
+            {await SendInputAsync(batch,ct);batch=new();}
         }
         bool overflow;
         lock(_eventGate){overflow=_overflow;_overflow=false;}
@@ -262,7 +266,13 @@ internal sealed class RemoteViewer : IDisposable
             batch.Events.Clear();batch.Events.Add(new InputEvent{Kind=InputKind.InputReleaseAll});
             _inputReady=false;MacUi.VideoInput(_view,0);throw new IOException("输入队列过载，已停止桌面以释放输入状态。");
         }
-        if(batch.Events.Count>0)await _session.SendInputAsync(batch,ct);
+        if(batch.Events.Count>0)await SendInputAsync(batch,ct);
+    }
+    private async Task SendInputAsync(InputBatch batch,CancellationToken ct)
+    {
+        var start=Stopwatch.GetTimestamp();
+        await _session.SendInputAsync(batch,ct);
+        _lastInputAckMs=Stopwatch.GetElapsedTime(start).TotalMilliseconds;
     }
     private async Task TransferClipboardAsync(bool send,CancellationToken ct)
     {
@@ -326,7 +336,7 @@ internal sealed class RemoteViewer : IDisposable
             if(resized.Display.ScaleUsesModes)_manualScale=true;
             else{_manualDpi=scale!.DpiPercent;_lastAttempt=null;}
         }
-        _offer=resized;_cursorShape=0;_lastCursor=0;MacUi.VideoCursor(_view,null,_offer.SeparateCursor);_dirty=true;_pan=default;_previousFrames=_previousBytes=0;_lastStats=Stopwatch.GetTimestamp();
+        _offer=resized;_cursorShape=0;_lastCursor=0;_lastInputAckMs=0;MacUi.VideoCursor(_view,null,_offer.SeparateCursor);_dirty=true;_pan=default;_previousFrames=_previousBytes=0;_lastStats=Stopwatch.GetTimestamp();
         _notice=resized.DynamicFollow?(_manualScale?" · 自动显示跟随已暂停":_manualDpi is not null?" · 手动系统比例，分辨率仍跟随":""):"";
         MacUi.VideoScale(_view,_offer,false);
         lock(_eventGate)_events.Clear();

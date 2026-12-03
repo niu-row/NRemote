@@ -10,6 +10,7 @@
 #include "../Platform/Display.h"
 #include "../../NRemote.Media/Transport/RtcPeer.h"
 #include "../../NRemote.Media/Timing/FramePacer.h"
+#include "../../NRemote.Media/Timing/MediaTiming.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -20,6 +21,8 @@
 #include <stdexcept>
 #include <string>
 #include <cmath>
+#include <condition_variable>
+#include <utility>
 
 using namespace std::chrono_literals;
 namespace {
@@ -175,6 +178,46 @@ private:
     dispatch_queue_t queue_,audio_queue_=nullptr;
 };
 
+// Decode reference frames in order, but never wait for the compositor on
+// the decoder thread. Ownership of each CVPixelBuffer crosses this one-slot
+// mailbox exactly once; superseded decoded images are safe to discard.
+struct DecodedImage {
+    CVPixelBufferRef frame=nullptr;
+    nr::MediaClock::time_point received{},decoded{};
+    DecodedImage()=default;
+    DecodedImage(CVPixelBufferRef f,nr::MediaClock::time_point r,nr::MediaClock::time_point d):frame(f),received(r),decoded(d){}
+    DecodedImage(const DecodedImage&)=delete;
+    DecodedImage& operator=(const DecodedImage&)=delete;
+    DecodedImage(DecodedImage&& x)noexcept:frame(std::exchange(x.frame,nullptr)),received(x.received),decoded(x.decoded){}
+    DecodedImage& operator=(DecodedImage&& x)noexcept{
+        if(this!=&x){if(frame)CVPixelBufferRelease(frame);frame=std::exchange(x.frame,nullptr);received=x.received;decoded=x.decoded;}return *this;
+    }
+    ~DecodedImage(){if(frame)CVPixelBufferRelease(frame);}
+};
+class DisplayMailbox {
+public:
+    explicit DisplayMailbox(nr::MediaTiming& timing):timing_(timing){}
+    void Put(DecodedImage image){
+        {std::lock_guard lock(mutex_);if(closed_)return;if(next_.frame)timing_.Superseded();next_=std::move(image);}
+        ready_.notify_one();
+    }
+    bool Take(DecodedImage& result){
+        std::unique_lock lock(mutex_);ready_.wait_for(lock,20ms,[&]{return closed_||next_.frame;});
+        if(closed_)return false;
+        result=std::move(next_);return true;
+    }
+    void Clear(){std::lock_guard lock(mutex_);if(next_.frame)timing_.Superseded();next_={};}
+    void Close(){{std::lock_guard lock(mutex_);closed_=true;next_={};}ready_.notify_all();}
+private:
+    nr::MediaTiming& timing_;
+    std::mutex mutex_;std::condition_variable ready_;
+    DecodedImage next_;bool closed_=false;
+};
+struct PresentationCounters {
+    nr::MediaTiming timing;
+    std::atomic<uint64_t> presented{0};
+};
+
 class Renderer {
 public:
     explicit Renderer(NrMacVideoView* view,nr::VideoCodec codec):view_(view){
@@ -187,14 +230,21 @@ public:
         if(!context_||!queue_||!color_){if(color_)CGColorSpaceRelease(color_);throw std::runtime_error("Metal renderer creation failed");}
     }
     ~Renderer(){if(color_)CGColorSpaceRelease(color_);}
-    bool Render(CVPixelBufferRef buffer,const nr::EncoderSettings& settings){
+    bool Render(const DecodedImage& decoded,const nr::EncoderSettings& settings,
+                const std::shared_ptr<PresentationCounters>& counters){
+        const auto present_start=nr::MediaClock::now();
+        const CFTimeInterval host_start=CACurrentMediaTime();
+        auto buffer=decoded.frame;
         @autoreleasepool {
             if(nr::IsHdr(settings.codec)&&!view_->hdrAvailable)throw std::runtime_error("HDR presentation display is unavailable");
             if(!view_->visible||!view_->width||!view_->height)return false;
             auto presentation=view_->presentation;
             NrMacViewport view{};uint64_t revision=0;
             if(!presentation->Requested(view,revision))return false;
+            const auto drawable_start=nr::MediaClock::now();
             auto drawable=[view_->layer nextDrawable];if(!drawable)return false;
+            const auto render_start=nr::MediaClock::now();
+            counters->timing.Observe(nr::MediaStage::DrawableWait,drawable_start,render_start);
             const uint32_t w=uint32_t(drawable.texture.width),h=uint32_t(drawable.texture.height);
             if(!w||!h||w>16384||h>16384)return false;
             int sl=0,st=0,sr=settings.width,sb=settings.height,dl=0,dt=0,dr=w,db=h;
@@ -220,11 +270,32 @@ public:
             id<MTLCommandBuffer> command=[queue_ commandBuffer];
             if(!command)return false;
             [context_ render:image toMTLTexture:drawable.texture commandBuffer:command bounds:bounds colorSpace:color_];
+            const auto received=decoded.received;
+            // Capture shared ownership, not the session/view pointer:
+            // presentation callbacks may outlive the render worker.
+            auto measured=counters;
             [drawable addPresentedHandler:^(id<MTLDrawable> shown){
-                if(shown.presentedTime>0)presentation->Presented(view,revision);
+                if(shown.presentedTime>0){
+                    presentation->Presented(view,revision);
+                    const auto notified=nr::MediaClock::now();
+                    const auto displayed=shown.presentedTime;
+                    // Metal reports the host time of the actual on-screen
+                    // presentation, not the (possibly deferred) callback.
+                    // Pair CACurrentMediaTime with the local steady clock at
+                    // render start; never compare machine clocks.
+                    if(displayed>=host_start&&displayed<=CACurrentMediaTime()){
+                        const auto actual=present_start+std::chrono::duration_cast<nr::MediaClock::duration>(
+                            std::chrono::duration<double>(displayed-host_start));
+                        measured->timing.Observe(nr::MediaStage::Present,present_start,actual);
+                        measured->timing.Observe(nr::MediaStage::ArrivalToPresent,received,actual);
+                        measured->timing.Observe(nr::MediaStage::CallbackDelay,actual,notified);
+                    }
+                    ++measured->presented;
+                }
             }];
             [command presentDrawable:drawable];[command commit];[command waitUntilCompleted];
             if(command.status==MTLCommandBufferStatusError)throw std::runtime_error("Metal render command failed");
+            counters->timing.Observe(nr::MediaStage::RenderWork,render_start);
             return true;
         }
     }
@@ -255,6 +326,7 @@ struct NrMacMedia {
     std::atomic<bool> stop{false};
     std::atomic<int32_t> error{0};
     std::atomic<uint64_t> processed{0};
+    std::shared_ptr<PresentationCounters> counters=std::make_shared<PresentationCounters>();
     ~NrMacMedia(){stop=true;if(audio_worker.joinable())audio_worker.join();if(worker.joinable())worker.join();capture.reset();encoder.reset();if(peer)peer->Close();}
     bool Running()const{return !stop&&!error&&!peer->Failed();}
 };
@@ -282,6 +354,7 @@ void host_worker(NrMacMedia& media){
             if(!wait_peer(media))return;
             auto start=std::chrono::steady_clock::now(),lastCheck=start,lastOpen=start;
             nr::FramePacer pacer(media.settings.fps,start);
+            nr::EncodeTiming encode_timing;
             bool idr=true;
             while(media.Running()){
                 @autoreleasepool {
@@ -291,13 +364,20 @@ void host_worker(NrMacMedia& media){
                     if(!media.peer->IsOpen()){if(now-lastOpen>5s){media.error=-13;return;}std::this_thread::sleep_for(5ms);continue;}
                     lastOpen=now;
                     nr::EncodedAccessUnit packet;
-                    for(int i=0;i<8&&media.encoder->Poll(packet);++i){if(!media.peer->Send(packet))idr=true;else ++media.processed;}
+                    for(int i=0;i<8&&media.encoder->Poll(packet);++i){
+                        encode_timing.Output(packet.pts_100ns,media.counters->timing);
+                        const auto sent=nr::MediaClock::now();
+                        if(!media.peer->Send(packet))idr=true;else ++media.processed;
+                        media.counters->timing.Observe(nr::MediaStage::Send,sent);
+                    }
                     now=std::chrono::steady_clock::now();
                     if(pacer.Take(now)){
                         idr=idr||media.peer->TakeKeyframeRequest();
+                        const auto source_start=nr::MediaClock::now();
                         if(auto frame=media.capture->Latest()){
+                            media.counters->timing.Observe(nr::MediaStage::Capture,source_start);
                             int64_t pts=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count()/100;
-                            if(media.encoder->Submit(frame,pts,idr))idr=false;
+                            if(media.encoder->Submit(frame,pts,idr)){idr=false;encode_timing.Accepted(pts,source_start);}
                             CVPixelBufferRelease(frame);
                         }
                     }
@@ -312,8 +392,27 @@ void view_worker(NrMacMedia& media){
     @autoreleasepool {
         try{
             auto decoder=std::make_unique<nr::mac::Decoder>(media.settings);
-            Renderer renderer(media.view,media.settings.codec);
             if(!wait_peer(media))return;
+            DisplayMailbox mailbox(media.counters->timing);
+            std::thread render_worker([&]{
+                @autoreleasepool {
+                    try{
+                        Renderer renderer(media.view,media.settings.codec);
+                        while(media.Running()){
+                            DecodedImage frame;
+                            if(!mailbox.Take(frame))break;
+                            if(!frame.frame)continue;
+                            media.counters->timing.Observe(nr::MediaStage::DisplayQueue,frame.decoded);
+                            renderer.Render(frame,media.settings,media.counters);
+                        }
+                    }catch(...){media.error=-22;}
+                }
+            });
+            // Close/wake before joining, including decoder exceptions.
+            struct RenderJoin {
+                DisplayMailbox& box;std::thread& worker;
+                ~RenderJoin(){box.Close();if(worker.joinable())worker.join();}
+            } join{mailbox,render_worker};
             media.peer->RequestKeyframe();auto lastOpen=std::chrono::steady_clock::now(),lastReset=lastOpen-10s;
             while(media.Running()){
                 @autoreleasepool {
@@ -321,19 +420,20 @@ void view_worker(NrMacMedia& media){
                     if(media.peer->IsOpen())lastOpen=now;else if(now-lastOpen>5s){media.error=-20;return;}
                     nr::EncodedAccessUnit packet;
                     if(!media.peer->Receive(packet,20ms))continue;
+                    auto begin=nr::MediaClock::now();
+                    media.counters->timing.Observe(nr::MediaStage::ReceiveQueue,packet.received_at,begin);
                     if(!decoder->Submit(packet)){
                         if(now-lastReset<1s){media.error=-21;return;}
-                        lastReset=now;media.peer->ResetReceive();decoder=std::make_unique<nr::mac::Decoder>(media.settings);continue;
+                        lastReset=now;mailbox.Clear();media.peer->ResetReceive();decoder=std::make_unique<nr::mac::Decoder>(media.settings);continue;
                     }
-                    if(auto frame=decoder->Take()){
-                        bool rendered=false;
-                        try{rendered=renderer.Render(frame,media.settings);}
-                        catch(...){CVPixelBufferRelease(frame);throw;}
-                        CVPixelBufferRelease(frame);if(rendered)++media.processed;
-                    }
+                    auto decoded=nr::MediaClock::now();
+                    media.counters->timing.Observe(nr::MediaStage::Decode,begin,decoded);
+                    int64_t output_pts=0;
+                    if(auto frame=decoder->Take(&output_pts))
+                        mailbox.Put(DecodedImage(frame,output_pts==packet.pts_100ns?packet.received_at:nr::MediaClock::time_point{},decoded));
                 }
             }
-            if(!media.stop)media.error=-20;
+            if(!media.stop&&!media.error)media.error=-20;
         }catch(...){media.error=-22;}
     }
 }
@@ -388,7 +488,10 @@ int32_t nr_mac_media_remote(NrMacMedia* media,const char* sdp,uint32_t length){
 int32_t nr_mac_media_stats(NrMacMedia* media,NrMacMediaStats* stats){
     if(!media||!stats)return -1;stats->error=media->error.load();
     stats->state=stats->error||media->peer->Failed()?2u:media->peer->IsOpen()?1u:0u;
-    stats->frames=media->peer->Frames();stats->bytes=media->peer->Bytes();stats->dropped=media->peer->Drops();stats->processed=media->processed.load();return 0;
+    stats->frames=media->peer->Frames();stats->bytes=media->peer->Bytes();stats->dropped=media->peer->Drops();stats->processed=media->view?media->counters->presented.load():media->processed.load();return 0;
+}
+int32_t nr_mac_media_timing(NrMacMedia* media,NrMediaTiming* timing){
+    if(!media||!timing)return -1;*timing=media->counters->timing.Snapshot();return 0;
 }
 int32_t nr_mac_media_viewport(NrMacMedia* media,const NrMacViewport* viewport){
     if(!media||!viewport||!media->view)return -1;media->view->presentation->Request(*viewport);return 0;

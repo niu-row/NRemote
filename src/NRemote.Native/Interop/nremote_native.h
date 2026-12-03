@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "../../NRemote.Media/Timing/MediaTimingTypes.h"
 
 #ifdef NR_EXPORTS
 #define NR_API extern "C" __declspec(dllexport)
@@ -107,6 +108,7 @@ NR_API int32_t nr_media_view_open(void* hwnd,const char* local,const char* remot
 NR_API int32_t nr_media_local_description(NrMedia* media,char* output,uint32_t capacity,uint32_t* written);
 NR_API int32_t nr_media_remote_description(NrMedia* media,const char* sdp,uint32_t length);
 NR_API int32_t nr_media_stats(NrMedia* media,NrMediaStats* stats);
+NR_API int32_t nr_media_timing(NrMedia* media,NrMediaTiming* timing);
 NR_API int32_t nr_media_viewport(NrMedia* media,const NrViewport* viewport);
 NR_API int32_t nr_media_audio_probe(uint32_t capture);
 NR_API int32_t nr_media_audio_stats(NrMedia* media,NrAudioStats* stats);

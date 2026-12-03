@@ -19,6 +19,8 @@ bool withInput=args.Contains("--input-probe")||withMacInput;
 bool withControlLease=args.Contains("--control-lease");
 bool withCursorSample=args.Contains("--cursor-sample");
 bool withSeparateCursor=args.Contains("--separate-cursor");
+bool withVsyncComparison=args.Contains("--compare-vsync");
+if(withVsyncComparison&&(!withSuper||!withControlLease||withInput))return 2;
 if(withSeparateCursor&&(!withSuper||!(withInput||withControlLease)||withCursorSample))return 2;
 if(withCursorSample&&(!withSuper||!withInput))return 2;
 bool withControl=withInput||withControlLease;
@@ -78,12 +80,12 @@ if(helpers.Length!=0)return 2;
 #endif
 bool withAudio=args.Contains("--audio");
 var codec=args.Contains("--444")?VideoCodec.Hevc444:args.Contains("--hdr10")?VideoCodec.HevcHdr10:args.Contains("--hevc")?VideoCodec.HevcMain:VideoCodec.H264Main;
-args=args.Where(x=>x is not ("--audio" or "--hevc" or "--444" or "--hdr10" or "--system-scale" or "--super-screen" or "--input-probe" or "--mac-input-probe" or "--control-lease" or "--cursor-sample" or "--separate-cursor") && !x.StartsWith("--scale-helper=",StringComparison.Ordinal) && !x.StartsWith("--display-id=",StringComparison.Ordinal) && !x.StartsWith("--resize-rounds=",StringComparison.Ordinal) && !x.StartsWith("--hold-seconds=",StringComparison.Ordinal)).ToArray();
+args=args.Where(x=>x is not ("--audio" or "--hevc" or "--444" or "--hdr10" or "--system-scale" or "--super-screen" or "--input-probe" or "--mac-input-probe" or "--control-lease" or "--cursor-sample" or "--separate-cursor" or "--compare-vsync") && !x.StartsWith("--scale-helper=",StringComparison.Ordinal) && !x.StartsWith("--display-id=",StringComparison.Ordinal) && !x.StartsWith("--resize-rounds=",StringComparison.Ordinal) && !x.StartsWith("--hold-seconds=",StringComparison.Ordinal)).ToArray();
 uint requestedFps=30;
 if (args.Length is < 3 or > 4 ||
     (args.Length==4 && (!uint.TryParse(args[3],out requestedFps) || requestedFps is < 1 or > 60)))
 {
-    Console.Error.WriteLine("Usage: NRemote.Media.Tests --send|--receive LOCAL_IPV4 PEER_IPV4 [FPS] [--audio] [--hevc|--444|--hdr10] [--system-scale|--super-screen] [--input-probe|--mac-input-probe|--control-lease] [--cursor-sample|--separate-cursor] [--resize-rounds=0..8] [--hold-seconds=0..120] [--display-id=EXACT_ID] [--scale-helper=ABSOLUTE_APP_EXECUTABLE]");return 2;
+    Console.Error.WriteLine("Usage: NRemote.Media.Tests --send|--receive LOCAL_IPV4 PEER_IPV4 [FPS] [--audio] [--hevc|--444|--hdr10] [--system-scale|--super-screen] [--input-probe|--mac-input-probe|--control-lease] [--cursor-sample|--separate-cursor] [--compare-vsync] [--resize-rounds=0..8] [--hold-seconds=0..120] [--display-id=EXACT_ID] [--scale-helper=ABSOLUTE_APP_EXECUTABLE]");return 2;
 }
 var role=args[0];var localText=args[1];var remoteText=args[2];
 if (
@@ -518,6 +520,40 @@ async Task ReceiveAsync(DeviceIdentity identity, TrustStore trust)
             $"{(after.Bytes-before.Bytes)*8/seconds/1_000_000:0.00} media Mbps, " +
             $"received={after.Frames-before.Frames}, rendered={after.Processed-before.Processed}, " +
             $"queue drops={after.Dropped-before.Dropped}, control RTT avg={pings.Average():0.0} ms.");
+        var timing=media.Timing();
+        Console.WriteLine("RECEIVER TIMING "+timing.ReceiverSummary);
+        Console.WriteLine("RENDERER TIMING "+timing.RendererSummary);
+        if(timing.ReceiveQueue.Count==0||timing.Decode.Count==0||timing.Present.Count==0)
+            throw new IOException("Native media timing did not record active receive/decode/presentation.");
+#if !WINDOWS
+        if(timing.ArrivalToPresent.Count==0||timing.DisplayQueue.Count==0)
+            throw new IOException("Mac real presentation timing unavailable.");
+#endif
+#if !WINDOWS
+        if(withVsyncComparison)
+        {
+            async Task Compare(string label,int sync)
+            {
+                if(MacViewerProbe.Vsync(window,sync)!=0)throw new IOException("Cannot set test viewer sync.");
+                await Task.Delay(500,ct); // Exclude queued presentation callbacks from prior mode.
+                var a=media.Timing();
+                var stats=media.Stats();
+                var timer=Stopwatch.StartNew();
+                for(int i=0;i<4;i++)
+                {
+                    await session.PingAsync(ct);
+                    await Task.Delay(1000,ct);
+                }
+                var b=media.Timing();
+                var end=media.Stats();
+                static double Mean(TimingSample a,TimingSample b)=>b.Count>a.Count?(b.TotalUs-a.TotalUs)/(double)(b.Count-a.Count)/1000:double.NaN;
+                Console.WriteLine($"PRESENTATION {label}: fps={(end.Processed-stats.Processed)/timer.Elapsed.TotalSeconds:0.0}, received={end.Frames-stats.Frames}, drops={end.Dropped-stats.Dropped}, superseded={b.Superseded-a.Superseded}, arrival-to-display={Mean(a.ArrivalToPresent,b.ArrivalToPresent):0.00}ms, drawable-wait={Mean(a.DrawableWait,b.DrawableWait):0.00}ms, render-work={Mean(a.RenderWork,b.RenderWork):0.00}ms, present={Mean(a.Present,b.Present):0.00}ms, callback-delay={Mean(a.CallbackDelay,b.CallbackDelay):0.00}ms");
+                if(end.Failed||end.Processed<=stats.Processed||b.ArrivalToPresent.Count<=a.ArrivalToPresent.Count)throw new IOException("Presentation timing comparison did not produce valid frames.");
+            }
+            try{await Compare("vsync",1);await Compare("immediate",0);}
+            finally{MacViewerProbe.Vsync(window,1);}
+        }
+#endif
         bool cursorMismatch=false;
         if(withInput)
         {
@@ -706,6 +742,8 @@ internal static class MacViewerProbe
     internal static extern int Presented(nint view,in MediaViewport raster);
     [System.Runtime.InteropServices.DllImport("libNRemote.Mac.InputProbe.dylib",EntryPoint="nr_probe_viewer_fullscreen")]
     internal static extern int Fullscreen(nint view,int action);
+    [System.Runtime.InteropServices.DllImport("libNRemote.Mac.InputProbe.dylib",EntryPoint="nr_probe_viewer_vsync")]
+    internal static extern int Vsync(nint view,int sync);
     [System.Runtime.InteropServices.DllImport("libNRemote.Mac.InputProbe.dylib",EntryPoint="nr_probe_viewer_cursor")]
     private static extern int Cursor(nint view,int x,int y,out int dx,out int dy,int clean);
     internal static int Cursor(nint view,int x,int y,out int dx,out int dy)=>Cursor(view,x,y,out dx,out dy,0);

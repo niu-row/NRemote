@@ -133,6 +133,8 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
 @property(nonatomic,strong) NSButton* revokeButton;
 @property(nonatomic,strong) NSButton* manageAccessButton;
 @property(nonatomic,strong) NSMenuItem* loginItem;
+@property(nonatomic,strong) NSMenuItem* lowLatencyItem;
+@property(nonatomic,weak) CAMetalLayer* activeVideoLayer;
 @property(nonatomic,strong) NSButton* fingerprintButton;
 @property(nonatomic,strong) NSButton* cancelConnect;
 @property(nonatomic) NSInteger workspace;
@@ -191,13 +193,24 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
     [self showMain:nil];
 }
 -(void)disconnectHost:(id)sender{[self emit:17 text:@"" a:0 b:0];}
+-(void)toggleLowLatency:(id)sender {
+    NSUserDefaults* defaults=NSUserDefaults.standardUserDefaults;
+    BOOL enabled=![defaults boolForKey:@"LowLatencyPresentation"];
+    [defaults setBool:enabled forKey:@"LowLatencyPresentation"];
+    _lowLatencyItem.state=enabled?NSControlStateValueOn:NSControlStateValueOff;
+    _activeVideoLayer.displaySyncEnabled=!enabled;
+}
 -(void)applicationDidFinishLaunching:(NSNotification*)note {
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"LowLatencyPresentation":@YES}];
     auto bar=[NSMenu new];auto appItem=[NSMenuItem new];[bar addItem:appItem];
     auto menu=[[NSMenu alloc]initWithTitle:@"NRemote"];appItem.submenu=menu;NSApp.mainMenu=bar;
     auto show=[[NSMenuItem alloc]initWithTitle:@"打开主窗口" action:@selector(showMain:) keyEquivalent:@"1"];show.target=self;[menu addItem:show];
     _loginItem=[[NSMenuItem alloc]initWithTitle:@"登录时启动 NRemote" action:@selector(toggleLogin:) keyEquivalent:@""];
     _loginItem.target=self;_loginItem.state=SMAppService.mainAppService.status==SMAppServiceStatusEnabled?NSControlStateValueOn:NSControlStateValueOff;[menu addItem:_loginItem];
     auto stop=[[NSMenuItem alloc]initWithTitle:@"断开当前被控连接" action:@selector(disconnectHost:) keyEquivalent:@""];stop.target=self;[menu addItem:stop];
+    _lowLatencyItem=[[NSMenuItem alloc]initWithTitle:@"低延迟呈现（关闭垂直同步）" action:@selector(toggleLowLatency:) keyEquivalent:@""];
+    _lowLatencyItem.target=self;_lowLatencyItem.state=[NSUserDefaults.standardUserDefaults boolForKey:@"LowLatencyPresentation"]?NSControlStateValueOn:NSControlStateValueOff;
+    [menu addItem:_lowLatencyItem];
     [menu addItem:NSMenuItem.separatorItem];
     auto quit=[[NSMenuItem alloc]initWithTitle:@"退出 NRemote" action:@selector(terminate:) keyEquivalent:@"q"];quit.target=NSApp;[menu addItem:quit];
     _window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1040,690)
@@ -1214,6 +1227,8 @@ NrMacVideoView* nr_mac_ui_video_open(const char* title,NrMacVideoCallback callba
         surface.owner=owner.get();surface.wantsLayer=YES;
         owner->layer=[CAMetalLayer layer];owner->layer.device=device;owner->layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
         owner->layer.framebufferOnly=NO;owner->layer.maximumDrawableCount=2;owner->layer.allowsNextDrawableTimeout=YES;
+        owner->layer.displaySyncEnabled=![NSUserDefaults.standardUserDefaults boolForKey:@"LowLatencyPresentation"];
+        mainController.activeVideoLayer=owner->layer;
         surface.layer=owner->layer;owner->surface=surface;
         NRVideoDelegate* delegate=[NRVideoDelegate new];delegate.owner=owner.get();delegate.surface=surface;owner->delegate=delegate;owner->window.delegate=delegate;
         delegate.mode=[[NSPopUpButton alloc]initWithFrame:NSZeroRect pullsDown:NO];
@@ -1291,6 +1306,7 @@ int32_t nr_mac_ui_video_colour(NrMacVideoView* v,uint32_t hdr){
 }
 void nr_mac_ui_video_close(NrMacVideoView* v){if(!v)return;main_sync(^{
     v->visible=false;v->input=false;v->presentation->Invalidate();
+    if(mainController.activeVideoLayer==v->layer)mainController.activeVideoLayer=nil;
     [(NRSurface*)v->surface releaseInput];
     auto delegate=(NRVideoDelegate*)v->delegate;[delegate.chromeTimer invalidate];delegate.chromeTimer=nil;
     ((NRSurface*)v->surface).owner=nullptr;delegate.owner=nullptr;

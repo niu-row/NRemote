@@ -49,6 +49,8 @@ internal static class MediaNative
     [DllImport(Dll, ExactSpelling = true)]
     internal static extern int nr_media_stats(MediaHandle media, out MediaStats stats);
     [DllImport(Dll, ExactSpelling = true)]
+    internal static extern int nr_media_timing(MediaHandle media, out MediaTiming timing);
+    [DllImport(Dll, ExactSpelling = true)]
     internal static extern int nr_media_viewport(MediaHandle media, in MediaViewport viewport);
     [DllImport(Dll, ExactSpelling = true)]
     internal static extern void nr_media_close(nint handle);
@@ -118,6 +120,12 @@ public sealed class NativeMedia : IDisposable
         return stats;
     }
 
+    public MediaTiming Timing()
+    {
+        Marshal.ThrowExceptionForHR(MediaNative.nr_media_timing(_handle, out var timing));
+        return timing;
+    }
+
     public void SetViewport(MediaViewport viewport) =>
         Marshal.ThrowExceptionForHR(MediaNative.nr_media_viewport(_handle, in viewport));
 
@@ -134,6 +142,7 @@ public sealed class WindowsDesktopSession : IHostDesktopSession
     private bool _answered, _disposed;
     private long _lastResize;
     public DesktopOffer Offer { get; private set; }
+    public MediaTiming Timing() => _media?.Timing() ?? default;
     public bool IsHealthy
     {
         get

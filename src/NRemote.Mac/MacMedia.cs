@@ -57,6 +57,7 @@ public sealed class MacMedia : IDisposable
     [DllImport(Library)] private static extern int nr_mac_media_local(MacMediaHandle handle,[Out] byte[] data,uint capacity,out uint length);
     [DllImport(Library)] private static extern int nr_mac_media_remote(MacMediaHandle handle,byte[] data,uint length);
     [DllImport(Library)] private static extern int nr_mac_media_stats(MacMediaHandle handle,out MacMediaStats stats);
+    [DllImport(Library)] private static extern int nr_mac_media_timing(MacMediaHandle handle,out MediaTiming timing);
     [DllImport(Library)] private static extern int nr_mac_media_viewport(MacMediaHandle handle,in MediaViewport viewport);
     [DllImport(Library,EntryPoint="nr_mac_media_close")] internal static extern void Close(nint handle);
     public static MacMedia Host(MacDisplay display, IPAddress local, IPAddress remote, MacMediaInfo info)
@@ -86,6 +87,10 @@ public sealed class MacMedia : IDisposable
     public MacMediaStats Stats()
     {
         MacPlatform.Check(nr_mac_media_stats(_handle,out var result),"Reading media statistics");return result;
+    }
+    public MediaTiming Timing()
+    {
+        MacPlatform.Check(nr_mac_media_timing(_handle,out var timing),"Reading media timing");return timing;
     }
     public void SetViewport(MediaViewport viewport) => MacPlatform.Check(nr_mac_media_viewport(_handle,in viewport),"Updating video viewport");
     public void Dispose() => _handle.Dispose();
