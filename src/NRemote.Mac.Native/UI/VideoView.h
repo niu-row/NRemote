@@ -45,3 +45,7 @@ struct NrMacVideoView {
     std::atomic<uint32_t> width{0},height{0};
     std::atomic<bool> input{false},visible{true},hdrAvailable{false};
 };
+
+// AppKit main-thread construction without ordering or activating the window.
+// nr_mac_ui_video_open presents the returned view; close owns its destruction.
+NrMacVideoView* nr_create_video_view(const char* title,NrMacVideoCallback callback);

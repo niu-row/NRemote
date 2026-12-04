@@ -34,3 +34,15 @@ target_compile_options(NRemote.Mac.CodecProbe PRIVATE -fobjc-arc)
 target_link_libraries(NRemote.Mac.CodecProbe PRIVATE "-framework Foundation"
   "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo")
 set_target_properties(NRemote.Mac.CodecProbe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/artifacts/tests")
+
+
+add_executable(NRemote.Mac.FullscreenProbe EXCLUDE_FROM_ALL
+  ../../tests/NRemote.Media.Tests/MacInputProbeWindow.mm)
+target_compile_features(NRemote.Mac.FullscreenProbe PRIVATE cxx_std_20)
+target_compile_options(NRemote.Mac.FullscreenProbe PRIVATE -fobjc-arc)
+target_compile_definitions(NRemote.Mac.FullscreenProbe PRIVATE NR_FULLSCREEN_PROBE)
+target_link_libraries(NRemote.Mac.FullscreenProbe PRIVATE NRemote.Mac.Platform
+  "-framework AppKit" "-framework ApplicationServices" "-framework ScreenCaptureKit"
+  "-framework QuartzCore" "-framework Metal")
+set_target_properties(NRemote.Mac.FullscreenProbe PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/artifacts/tests")

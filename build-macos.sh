@@ -22,8 +22,9 @@ bash scripts/prepare-dependencies.sh
 "$cmake" -S . -B artifacts/native-build-macos -DCMAKE_BUILD_TYPE="$configuration" -DCMAKE_OSX_ARCHITECTURES="$arch" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
 "$cmake" --build artifacts/native-build-macos --target NRemote.Mac.Media --parallel 8
 if "$test_native"; then
-    "$cmake" --build artifacts/native-build-macos --target NRemote.Mac.CodecProbe --parallel 8
+    "$cmake" --build artifacts/native-build-macos --target NRemote.Mac.CodecProbe NRemote.Mac.FullscreenProbe --parallel 8
     artifacts/tests/NRemote.Mac.CodecProbe
+    artifacts/tests/NRemote.Mac.FullscreenProbe
     "$dotnet" run --project tests/NRemote.Portable.Tests -c "$configuration"
     "$dotnet" run --project tests/NRemote.Mac.Tests -c "$configuration"
 fi

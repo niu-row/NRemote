@@ -154,26 +154,62 @@ __attribute__((visibility("default"))) void nr_probe_close(void* handle){
 
 @interface NSObject (NRProbeChrome)
 -(void)setImmersiveLayout:(BOOL)enabled;
+-(void)closeImmersivePanel:(BOOL)restoreFocus;
+-(void)layoutImmersiveChrome;
+-(void)moveCapsule:(CGFloat)delta finished:(BOOL)finished;
+-(NSApplicationPresentationOptions)window:(NSWindow*)window willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)options;
 @end
 extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_layout(NrMacVideoView* v){
     if(!v)return -1;
     __block int result=-2;
     main_sync(^{
+        id delegate=v->delegate;
         NSView* content=v->window.contentView;
-        NSView* bar=[v->delegate valueForKey:@"toolbarBar"];
-        if(!bar||v->status.hidden||bar.hidden)return;
-        [v->delegate setImmersiveLayout:YES];
+        NSView* bar=[delegate valueForKey:@"toolbarBar"];
+        NSButton* capsule=[delegate valueForKey:@"capsule"];
+        NSStackView* toolbar=[delegate valueForKey:@"toolbar"];
+        if(!bar||!capsule||!toolbar||v->status.hidden||bar.hidden||!capsule.hidden)return;
+        auto options=[delegate window:v->window willUseFullScreenPresentationOptions:NSApplicationPresentationAutoHideMenuBar|NSApplicationPresentationAutoHideDock];
+        if(options!=(NSApplicationPresentationFullScreen|NSApplicationPresentationHideMenuBar|NSApplicationPresentationHideDock)){result=-4;return;}
+        id savedPosition=[delegate valueForKey:@"capsulePosition"];
+        [delegate setImmersiveLayout:YES];
         [content layoutSubtreeIfNeeded];
+        uint32_t width=v->width,height=v->height;
         auto full=[&](){
             return NSEqualRects(v->surface.frame,content.bounds)&&
-                v->status.hidden&&v->width>0&&v->height>0;
+                v->status.hidden&&v->width==width&&v->height==height&&width>0&&height>0;
         };
-        if(full()&&bar.hidden){
-            bar.hidden=NO;[content layoutSubtreeIfNeeded];
-            if(full())result=0;
-        }
-        [v->delegate setImmersiveLayout:NO];
-        if(v->status.hidden||bar.hidden||NSHeight(v->surface.frame)>=NSHeight(content.bounds))result=-3;
+        auto hit=[&](NSPoint p){return [content hitTest:[content convertPoint:p toView:content.superview]];};
+        auto inside=[&](NSView* child,NSView* root){return child==root||(child&&[child isDescendantOf:root]);};
+        do{
+            if(!full()||!bar.hidden||capsule.hidden||NSWidth(capsule.frame)>64||NSHeight(capsule.frame)>24){result=-5;break;}
+            NSPoint left=NSMakePoint(NSMinX(content.bounds)+1,NSMaxY(content.bounds)-1);
+            NSPoint right=NSMakePoint(NSMaxX(content.bounds)-1,NSMaxY(content.bounds)-1);
+            if(hit(left)!=v->surface||hit(right)!=v->surface||hit(NSMakePoint(NSMidX(capsule.frame),NSMidY(capsule.frame)))!=capsule){result=-6;break;}
+            [capsule performClick:nil];[content layoutSubtreeIfNeeded];
+            if(bar.hidden||!full()||toolbar.orientation!=NSUserInterfaceLayoutOrientationVertical||
+                NSWidth(bar.frame)>350||!NSContainsRect(content.bounds,bar.frame)||
+                !inside(hit(NSMakePoint(NSMidX(bar.frame),NSMidY(bar.frame))),bar)){
+                NSLog(@"Expanded panel: hidden=%d full=%d orientation=%ld panel=%@ content=%@ hit=%@",bar.hidden,full(),(long)toolbar.orientation,NSStringFromRect(bar.frame),NSStringFromRect(content.bounds),hit(NSMakePoint(NSMidX(bar.frame),NSMidY(bar.frame))));
+                result=-7;break;
+            }
+            [capsule performClick:nil];[content layoutSubtreeIfNeeded];
+            if(!bar.hidden||!full()){result=-8;break;}
+            // Relocation clamps at the edges without affecting the drawable.
+            [delegate moveCapsule:-100000 finished:NO];
+            [content layoutSubtreeIfNeeded];
+            if(NSMinX(capsule.frame)<NSMinX(content.bounds)||NSMinX(capsule.frame)>NSMinX(content.bounds)+8||!full()){result=-9;break;}
+            [delegate moveCapsule:100000 finished:NO];
+            [capsule performClick:nil];[content layoutSubtreeIfNeeded];
+            if(NSMaxX(capsule.frame)>NSMaxX(content.bounds)||!NSContainsRect(content.bounds,bar.frame)||!full()){result=-10;break;}
+            [delegate closeImmersivePanel:YES];
+            if(!bar.hidden||!full()){result=-11;break;}
+            result=0;
+        }while(false);
+        [delegate setValue:savedPosition forKey:@"capsulePosition"];
+        [delegate setImmersiveLayout:NO];
+        if(v->status.hidden||bar.hidden||!capsule.hidden||toolbar.orientation!=NSUserInterfaceLayoutOrientationHorizontal||
+            NSHeight(v->surface.frame)>=NSHeight(content.bounds))result=-3;
     });
     return result;
 }
@@ -217,7 +253,10 @@ extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_fullscreen
         BOOL full=(v->window.styleMask&NSWindowStyleMaskFullScreen)!=0;
         if(action<0){
             NSButton* button=[v->delegate valueForKey:@"full"];
-            result=full&&[button.title isEqualToString:@"退出全屏"]?1:!full&&[button.title isEqualToString:@"全屏"]?0:2;
+            const auto flags=NSApp.currentSystemPresentationOptions;
+            const bool hidden=(flags&NSApplicationPresentationHideMenuBar)&&(flags&NSApplicationPresentationHideDock)&&
+                !(flags&(NSApplicationPresentationAutoHideMenuBar|NSApplicationPresentationAutoHideDock));
+            result=full&&[button.title isEqualToString:@"退出全屏"]&&hidden?1:!full&&[button.title isEqualToString:@"全屏"]?0:2;
         }else if(full!=(action!=0))[v->window toggleFullScreen:nil];
     });
     return result;
@@ -291,3 +330,51 @@ extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_vsync(NrMa
     main_sync(^{v->layer.displaySyncEnabled=sync!=0;});
     return 0;
 }
+
+#ifdef NR_FULLSCREEN_PROBE
+#include <cstdio>
+static int moves=0,releases=0;
+static void viewer_event(int32_t kind,int32_t,int32_t,uint32_t,int32_t,const NrMacViewport*){
+    if(kind==1)++moves;if(kind==5)++releases;
+}
+int main(){
+    @autoreleasepool{
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        // Hidden, never orders front, activates, captures a screen, or
+        // posts an input event to the user's running remote application.
+        auto v=nr_create_video_view("NRemote fullscreen layout verification",viewer_event);
+        if(!v){fprintf(stderr,"Cannot create viewer\n");return 1;}
+        int result=nr_probe_viewer_layout(v);
+        if(!result){
+            [v->delegate setImmersiveLayout:YES];
+            [v->window.contentView layoutSubtreeIfNeeded];
+            NrMacViewport raster{v->width,v->height,v->width,v->height,0,0,int32_t(v->width),int32_t(v->height),0,0,int32_t(v->width),int32_t(v->height)};
+            v->presentation->Request(raster);
+            uint64_t version=0;NrMacViewport requested{};
+            v->presentation->Requested(requested,version);v->presentation->Presented(raster,version);
+            v->input=true;
+            NSView* content=v->window.contentView;
+            NSButton* capsule=[v->delegate valueForKey:@"capsule"];
+            auto event=[&](NSPoint point){
+                return [NSEvent mouseEventWithType:NSEventTypeMouseMoved location:[content convertPoint:point toView:nil]
+                    modifierFlags:0 timestamp:0 windowNumber:v->window.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0];
+            };
+            moves=releases=0;
+            [v->surface mouseMoved:event(NSMakePoint(2,NSMaxY(content.bounds)-2))];
+            if(moves!=1||releases!=0)result=-12;
+            [v->surface mouseMoved:event(NSMakePoint(NSMidX(capsule.frame),NSMidY(capsule.frame)))];
+            if(moves!=1||releases!=0)result=-13;
+            [capsule performClick:nil];
+            NSView* bar=[v->delegate valueForKey:@"toolbarBar"];
+            [v->surface mouseMoved:event(NSMakePoint(NSMidX(bar.frame),NSMidY(bar.frame)))];
+            if(moves!=1||releases==0)result=-14;
+            [v->delegate closeImmersivePanel:NO];
+        }
+        nr_mac_ui_video_close(v);
+        if(result){fprintf(stderr,"Fullscreen probe failed: %d\n",result);return 1;}
+        puts("PASS fullscreen flags, compact capsule, collapsed/expanded geometry, clamped relocation, remote hit routing, input release and restoration.");
+        return 0;
+    }
+}
+#endif

@@ -859,7 +859,16 @@ static NRFilePanel* filePanel(int32_t role){
     if(!inside&&!(kind==2&&value==0))return;
     _owner->callback(kind,x,y,code,value,valid?&raster:nullptr);
 }
--(void)mouseMoved:(NSEvent*)e{[self refreshPointer];if(_owner&&_owner->input&&!_pan)[self emit:1 event:e code:0 value:0];}
+-(BOOL)eventOverSurface:(NSEvent*)e{
+    auto content=self.window.contentView;
+    if(!content)return NO;
+    auto p=[content.superview convertPoint:e.locationInWindow fromView:nil];
+    return [content hitTest:p]==self;
+}
+-(void)mouseMoved:(NSEvent*)e{
+    [self refreshPointer];
+    if(_owner&&_owner->input&&!_pan&&[self eventOverSurface:e])[self emit:1 event:e code:0 value:0];
+}
 -(void)mouseDown:(NSEvent*)e{
     [self.window makeFirstResponder:self];
     if(_pan){_dragging=YES;_last=[self pixel:e];return;}
@@ -871,16 +880,16 @@ static NRFilePanel* filePanel(int32_t role){
 }
 -(void)mouseDragged:(NSEvent*)e{
     if(_pan&&_dragging){auto p=[self pixel:e];_owner->presentation->Invalidate();_owner->callback(10,int32_t(p.x-_last.x),int32_t(p.y-_last.y),0,0,nullptr);_last=p;}
-    else [self mouseMoved:e];
+    else if(_owner&&_owner->input&&!_pan)[self emit:1 event:e code:0 value:0];
 }
 -(void)rightMouseDown:(NSEvent*)e{[self.window makeFirstResponder:self];if(_owner&&_owner->input&&!_pan)[self emit:2 event:e code:2 value:1];}
 -(void)rightMouseUp:(NSEvent*)e{if(_owner&&_owner->input&&!_pan)[self emit:2 event:e code:2 value:0];}
--(void)rightMouseDragged:(NSEvent*)e{[self mouseMoved:e];}
+-(void)rightMouseDragged:(NSEvent*)e{if(_owner&&_owner->input&&!_pan)[self emit:1 event:e code:0 value:0];}
 -(void)otherMouseDown:(NSEvent*)e{if(_owner&&_owner->input&&!_pan&&e.buttonNumber<5)[self emit:2 event:e code:uint32_t(e.buttonNumber+1) value:1];}
 -(void)otherMouseUp:(NSEvent*)e{if(_owner&&_owner->input&&!_pan&&e.buttonNumber<5)[self emit:2 event:e code:uint32_t(e.buttonNumber+1) value:0];}
--(void)otherMouseDragged:(NSEvent*)e{[self mouseMoved:e];}
+-(void)otherMouseDragged:(NSEvent*)e{if(_owner&&_owner->input&&!_pan)[self emit:1 event:e code:0 value:0];}
 -(void)scrollWheel:(NSEvent*)e{
-    if(_owner&&_owner->input&&!_pan){
+    if(_owner&&_owner->input&&!_pan&&[self eventOverSurface:e]){
         auto delta=int32_t(std::clamp(std::round(e.scrollingDeltaY*(e.hasPreciseScrollingDeltas?12:120)),-1200.0,1200.0));
         if(delta)[self emit:3 event:e code:0 value:delta];
     }
@@ -916,6 +925,42 @@ static NRFilePanel* filePanel(int32_t role){
 -(void)releaseInput{[self restoreLocalCursor];_pointerIndicator.hidden=YES;_modifiers.fill(false);_dragging=NO;if(_owner)_owner->callback(5,0,0,0,0,nullptr);}
 -(BOOL)resignFirstResponder{[self releaseInput];return [super resignFirstResponder];}
 @end
+// A small local-only hit target. Dragging never sends remote input and a
+// remote drag that started on the video remains owned by the video surface.
+@interface NRFullscreenCapsule : NSButton
+@property(nonatomic,copy) void (^beginInteraction)(void);
+@property(nonatomic,copy) void (^moveBy)(CGFloat delta,BOOL finished);
+@end
+@implementation NRFullscreenCapsule {
+    BOOL _tracking,_dragged;
+    CGFloat _startX,_lastX;
+}
+-(BOOL)acceptsFirstMouse:(NSEvent*)event{return YES;}
+-(BOOL)acceptsFirstResponder{return YES;}
+-(void)resetCursorRects{[self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];}
+-(void)mouseDown:(NSEvent*)event{
+    if(!self.enabled)return;
+    _tracking=YES;_dragged=NO;_startX=_lastX=event.locationInWindow.x;
+    if(_beginInteraction)_beginInteraction();
+    self.highlighted=YES;
+}
+-(void)mouseDragged:(NSEvent*)event{
+    if(!_tracking)return;
+    CGFloat x=event.locationInWindow.x;
+    if(!_dragged&&std::abs(x-_startX)<4)return;
+    _dragged=YES;
+    if(_moveBy)_moveBy(x-_lastX,NO);
+    _lastX=x;
+}
+-(void)mouseUp:(NSEvent*)event{
+    if(!_tracking)return;
+    _tracking=NO;self.highlighted=NO;
+    if(_dragged){if(_moveBy)_moveBy(0,YES);}
+    else if(NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],self.bounds))[self performClick:nil];
+    else if(_moveBy)_moveBy(0,YES);
+}
+@end
+
 @interface NRVideoDelegate : NSObject<NSWindowDelegate>
 @property(nonatomic) NrMacVideoView* owner;
 @property(nonatomic,strong) NRSurface* surface;
@@ -934,57 +979,146 @@ static NRFilePanel* filePanel(int32_t role){
 @property(nonatomic,strong) NSTextField* statusLabel;
 @property(nonatomic,strong) NSArray<NSLayoutConstraint*>* normalLayout;
 @property(nonatomic,strong) NSArray<NSLayoutConstraint*>* fullscreenLayout;
-@property(nonatomic,strong) NSTimer* chromeTimer;
+@property(nonatomic,strong) NSStackView* toolbar;
+@property(nonatomic,strong) NSView* toolbarSpacer;
+@property(nonatomic,strong) NSTextField* panelHeading;
+@property(nonatomic,strong) NSTextField* panelStatus;
+@property(nonatomic,strong) NRFullscreenCapsule* capsule;
+@property(nonatomic,strong) NSArray<NSLayoutConstraint*>* normalBarLayout;
+@property(nonatomic,strong) NSArray<NSLayoutConstraint*>* panelBarLayout;
+@property(nonatomic,strong) NSLayoutConstraint* panelCenter;
+@property(nonatomic,strong) NSLayoutConstraint* panelTop;
+@property(nonatomic,strong) NSLayoutConstraint* panelWidth;
+@property(nonatomic,strong) id panelMonitor;
+@property(nonatomic) CGFloat capsulePosition;
 @property(nonatomic) BOOL immersive;
-@property(nonatomic) NSTimeInterval revealUntil;
+-(void)closeImmersivePanel:(BOOL)restoreFocus;
+-(void)layoutImmersiveChrome;
 @end
 @implementation NRVideoDelegate
--(void)updateImmersiveChrome {
+-(NSApplicationPresentationOptions)window:(NSWindow*)window willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)options{
+    // Native fullscreen Space. Hide, rather than auto-hide: reaching any
+    // screen edge must remain a remote operation. No kiosk restrictions.
+    return NSApplicationPresentationFullScreen|NSApplicationPresentationHideMenuBar|NSApplicationPresentationHideDock;
+}
+-(void)layoutImmersiveChrome{
     if(!_owner||!_immersive)return;
-    NSWindow* window=_owner->window;
-    NSView* content=window.contentView;
-    NSPoint point=[content convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
-    const NSRect bounds=content.bounds;
-    const BOOL horizontal=point.x>=NSMinX(bounds)&&point.x<NSMaxX(bounds);
-    const BOOL active=NSApp.active&&window.keyWindow;
-    const BOOL edge=horizontal&&point.y>=NSMaxY(bounds)-5;
-    const BOOL over=horizontal&&point.y>=NSMaxY(bounds)-NSHeight(_toolbarBar.frame)-8;
-    const NSTimeInterval now=NSProcessInfo.processInfo.systemUptime;
-    BOOL show=!_toolbarBar.hidden;
-    if(active&&edge&&NSEvent.pressedMouseButtons==0){_revealUntil=now+0.6;show=YES;}
-    else if(show&&active&&(over||NSEvent.pressedMouseButtons!=0))_revealUntil=now+0.6;
-    else if(!active||now>=_revealUntil)show=NO;
-    if(show==_toolbarBar.hidden){
-        if(show)[_surface releaseInput];
-        _toolbarBar.hidden=!show;
-        if(!show&&active)[window makeFirstResponder:_surface];
+    NSWindow* window=_owner->window;NSView* content=window.contentView;
+    NSRect bounds=content.bounds;
+    const CGFloat margin=6,width=56,height=18;
+    // A camera housing may occupy the middle of a fullscreen display.
+    CGFloat inset=0;
+    if(window.screen){
+        NSRect screenContent=[window convertRectToScreen:[content convertRect:bounds toView:nil]];
+        inset=std::max(CGFloat(0),NSMaxY(screenContent)-(NSMaxY(window.screen.frame)-window.screen.safeAreaInsets.top));
+    }
+    CGFloat available=std::max(CGFloat(0),NSWidth(bounds)-width-2*margin);
+    CGFloat left=NSMinX(bounds)+margin+available*_capsulePosition;
+    _capsule.frame=NSMakeRect(left,NSMaxY(bounds)-inset-margin-height,width,height);
+    CGFloat panelWidth=std::min(CGFloat(340),std::max(CGFloat(1),NSWidth(bounds)-2*margin));
+    _panelWidth.constant=panelWidth;
+    // Keep the expanded panel entirely within the display even when the
+    // capsule has been moved near an edge.
+    CGFloat center=std::clamp(NSMidX(_capsule.frame),NSMinX(bounds)+margin+panelWidth/2,
+        std::max(NSMinX(bounds)+margin+panelWidth/2,NSMaxX(bounds)-margin-panelWidth/2));
+    _panelCenter.constant=center-NSMinX(bounds);
+    _panelTop.constant=inset+margin+height+6;
+    [window invalidateCursorRectsForView:_capsule];
+}
+-(void)closeImmersivePanel:(BOOL)restoreFocus{
+    if(_panelMonitor){[NSEvent removeMonitor:_panelMonitor];_panelMonitor=nil;}
+    if(!_immersive)return;
+    _toolbarBar.hidden=YES;
+    _capsule.image=[NSImage imageWithSystemSymbolName:@"chevron.down" accessibilityDescription:nil];
+    [_capsule setAccessibilityLabel:@"展开远控菜单"];
+    if(restoreFocus&&_owner&&_owner->window.keyWindow)[_owner->window makeFirstResponder:_surface];
+    [_surface refreshPointer];
+}
+-(void)toggleImmersivePanel:(id)sender{
+    if(!_owner||!_immersive)return;
+    if(!_toolbarBar.hidden){[self closeImmersivePanel:YES];return;}
+    [_surface releaseInput];
+    [_owner->window makeFirstResponder:_capsule];
+    _toolbarBar.hidden=NO;
+    _capsule.image=[NSImage imageWithSystemSymbolName:@"chevron.up" accessibilityDescription:nil];
+    [_capsule setAccessibilityLabel:@"收起远控菜单"];
+    [self layoutImmersiveChrome];
+    [_owner->window.contentView layoutSubtreeIfNeeded];
+    __weak NRVideoDelegate* weakSelf=self;
+    _panelMonitor=[NSEvent addLocalMonitorForEventsMatchingMask:
+        NSEventMaskLeftMouseDown|NSEventMaskRightMouseDown|NSEventMaskOtherMouseDown|NSEventMaskKeyDown
+        handler:^NSEvent*(NSEvent* event){
+            NRVideoDelegate* self=weakSelf;
+            if(!self||!self.owner||event.window!=self.owner->window)return event;
+            if(event.type==NSEventTypeKeyDown){
+                if(event.keyCode==53){[self closeImmersivePanel:YES];return nil;}
+                return event;
+            }
+            auto content=self.owner->window.contentView;
+            NSPoint point=[content convertPoint:event.locationInWindow fromView:nil];
+            if(!NSPointInRect(point,self.toolbarBar.frame)&&!NSPointInRect(point,self.capsule.frame))
+                [self closeImmersivePanel:YES];
+            return event; // An outside click still belongs to the remote surface.
+        }];
+}
+-(void)moveCapsule:(CGFloat)delta finished:(BOOL)finished{
+    if(!_owner||!_immersive)return;
+    if(delta!=0){
+        [self closeImmersivePanel:NO];
+        CGFloat travel=NSWidth(_owner->window.contentView.bounds)-NSWidth(_capsule.frame)-12;
+        if(travel>0)_capsulePosition=std::clamp(_capsulePosition+delta/travel,CGFloat(0),CGFloat(1));
+        [self layoutImmersiveChrome];
+        [_owner->window.contentView layoutSubtreeIfNeeded];
+    }
+    if(finished){
+        [NSUserDefaults.standardUserDefaults setDouble:_capsulePosition forKey:@"FullscreenCapsulePosition"];
+        [self closeImmersivePanel:YES];
     }
 }
--(void)setImmersiveLayout:(BOOL)enabled {
-    if(_immersive==enabled)return;
-    _immersive=enabled;
+-(void)setImmersiveLayout:(BOOL)enabled{
+    if(_immersive==enabled||!_owner)return;
     [_surface releaseInput];
-    [_chromeTimer invalidate];_chromeTimer=nil;
     if(enabled){
+        _immersive=YES;
         [NSLayoutConstraint deactivateConstraints:_normalLayout];
+        [NSLayoutConstraint deactivateConstraints:_normalBarLayout];
+        _toolbarBar.hidden=YES;_statusLabel.hidden=YES;
+        _toolbar.orientation=NSUserInterfaceLayoutOrientationVertical;
+        _toolbar.alignment=NSLayoutAttributeLeading;
+        _toolbar.spacing=8;
+        _toolbarSpacer.hidden=YES;_panelHeading.hidden=NO;_panelStatus.hidden=NO;
+        _toolbarBar.layer.cornerRadius=12;_toolbarBar.layer.borderWidth=1;
+        _toolbarBar.layer.borderColor=rgb(0xdfe5ef).CGColor;
+        _capsule.hidden=NO;
+        [self layoutImmersiveChrome];
+        [NSLayoutConstraint activateConstraints:_panelBarLayout];
         [NSLayoutConstraint activateConstraints:_fullscreenLayout];
-        _toolbarBar.hidden=YES;_statusLabel.hidden=YES;_revealUntil=0;
-        __weak NRVideoDelegate* weakSelf=self;
-        _chromeTimer=[NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer*){[weakSelf updateImmersiveChrome];}];
     }else{
+        [self closeImmersivePanel:NO];
+        _immersive=NO;_capsule.hidden=YES;
         [NSLayoutConstraint deactivateConstraints:_fullscreenLayout];
-        [NSLayoutConstraint activateConstraints:_normalLayout];
+        [NSLayoutConstraint deactivateConstraints:_panelBarLayout];
+        _toolbar.orientation=NSUserInterfaceLayoutOrientationHorizontal;
+        _toolbar.alignment=NSLayoutAttributeCenterY;
+        _toolbar.spacing=10;
+        _toolbarSpacer.hidden=NO;_panelHeading.hidden=YES;_panelStatus.hidden=YES;
+        _toolbarBar.layer.cornerRadius=0;_toolbarBar.layer.borderWidth=0;
         _toolbarBar.hidden=NO;_statusLabel.hidden=NO;
+        [NSLayoutConstraint activateConstraints:_normalBarLayout];
+        [NSLayoutConstraint activateConstraints:_normalLayout];
     }
     [_owner->window.contentView layoutSubtreeIfNeeded];
     [_surface updatePixels];
+    if(_owner->window.keyWindow)[_owner->window makeFirstResponder:_surface];
 }
 -(BOOL)windowShouldClose:(NSWindow*)sender{if(_owner)_owner->callback(6,0,0,0,0,nullptr);return NO;}
--(void)windowDidResignKey:(NSNotification*)n{[_surface releaseInput];}
+-(void)windowDidResignKey:(NSNotification*)n{[self closeImmersivePanel:NO];[_surface releaseInput];}
+-(void)windowDidBecomeKey:(NSNotification*)n{if(_immersive&&_toolbarBar.hidden&&_owner)[_owner->window makeFirstResponder:_surface];}
+-(void)windowDidResize:(NSNotification*)n{[self layoutImmersiveChrome];}
 -(void)windowDidMove:(NSNotification*)n{if(_owner)_owner->callback(7,0,0,0,0,nullptr);}
--(void)windowDidChangeScreen:(NSNotification*)n{if(_owner){_owner->hdrAvailable=hdr_screen(_owner->window.screen);_owner->callback(7,0,0,0,0,nullptr);}}
+-(void)windowDidChangeScreen:(NSNotification*)n{if(_owner){[self layoutImmersiveChrome];_owner->hdrAvailable=hdr_screen(_owner->window.screen);_owner->callback(7,0,0,0,0,nullptr);}}
 -(void)windowDidChangeBackingProperties:(NSNotification*)n{[_surface updatePixels];}
--(void)windowDidMiniaturize:(NSNotification*)n{if(_owner)_owner->visible=false;[_surface releaseInput];}
+-(void)windowDidMiniaturize:(NSNotification*)n{if(_owner)_owner->visible=false;[self closeImmersivePanel:NO];[_surface releaseInput];}
 -(void)windowDidDeminiaturize:(NSNotification*)n{if(_owner)_owner->visible=true;[_surface updatePixels];}
 -(void)scale:(id)sender {
     if(!_owner)return;
@@ -996,11 +1130,11 @@ static NRFilePanel* filePanel(int32_t role){
     if(_owner){[_surface releaseInput];_owner->presentation->Invalidate();_owner->callback(9,0,0,0,_zoom.intValue,nullptr);}
 }
 -(void)windowWillEnterFullScreen:(NSNotification*)n{[self setImmersiveLayout:YES];}
--(void)windowDidEnterFullScreen:(NSNotification*)n{_full.title=@"退出全屏";[self setImmersiveLayout:YES];}
+-(void)windowDidEnterFullScreen:(NSNotification*)n{_full.title=@"退出全屏";[self setImmersiveLayout:YES];[self layoutImmersiveChrome];}
 -(void)windowWillExitFullScreen:(NSNotification*)n{[self setImmersiveLayout:NO];}
 -(void)windowDidExitFullScreen:(NSNotification*)n{_full.title=@"全屏";[self setImmersiveLayout:NO];}
--(void)windowDidFailToEnterFullScreen:(NSWindow*)window{[self setImmersiveLayout:NO];}
--(void)windowDidFailToExitFullScreen:(NSWindow*)window{[self setImmersiveLayout:YES];}
+-(void)windowDidFailToEnterFullScreen:(NSWindow*)window{_full.title=@"全屏";[self setImmersiveLayout:NO];}
+-(void)windowDidFailToExitFullScreen:(NSWindow*)window{_full.title=@"退出全屏";[self setImmersiveLayout:YES];[self layoutImmersiveChrome];}
 -(void)panChanged:(NSButton*)sender{[_surface releaseInput];_surface.pan=sender.state==NSControlStateValueOn;}
 -(void)controlChanged:(NSButton*)sender{if(_owner){_controlPreference=sender.state==NSControlStateValueOn;if(!_controlPreference)[_surface releaseInput];_owner->input=_controlPreference;[_surface refreshPointer];}}
 -(void)systemScaleAction:(NSMenuItem*)sender {
@@ -1017,7 +1151,7 @@ static NRFilePanel* filePanel(int32_t role){
     BOOL mute=![sender.title isEqualToString:@"取消静音"];
     sender.title=mute?@"取消静音":@"静音";_owner->callback(12,0,0,0,mute?1:0,nullptr);
 }
--(void)fullscreen:(id)sender{[_owner->window toggleFullScreen:nil];}
+-(void)fullscreen:(id)sender{if(_owner){[self closeImmersivePanel:NO];[_owner->window toggleFullScreen:nil];}}
 -(void)disconnect:(id)sender{if(_owner)_owner->callback(6,0,0,0,0,nullptr);}
 @end
 
@@ -1211,75 +1345,121 @@ void nr_mac_ui_quit(void){dispatch_async(dispatch_get_main_queue(),^{
     NSEvent* event=[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
         windowNumber:0 context:nil subtype:0 data1:0 data2:0];[NSApp postEvent:event atStart:YES];
 });}
-NrMacVideoView* nr_mac_ui_video_open(const char* title,NrMacVideoCallback callback){
-    if(!callback)return nullptr;
+NrMacVideoView* nr_create_video_view(const char* title,NrMacVideoCallback callback){
+    // Construction is independent of activation, including the initial
+    // layout. The public open entry point presents the completed window.
+    if(!NSThread.isMainThread||!callback)return nullptr;
     NSString* t=str(title);
+    auto owner=std::make_unique<NrMacVideoView>();owner->callback=callback;
+    id<MTLDevice> device=MTLCreateSystemDefaultDevice();if(!device)return nullptr;
+    owner->window=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,1150,760)
+        styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO];
+    owner->window.title=t;owner->window.minSize=NSMakeSize(1140,380);
+    owner->window.releasedWhenClosed=NO;owner->window.acceptsMouseMovedEvents=YES;
+    NRSurface* surface=[[NRSurface alloc]initWithFrame:NSMakeRect(0,0,100,100)];
+    surface.owner=owner.get();surface.wantsLayer=YES;
+    owner->layer=[CAMetalLayer layer];owner->layer.device=device;owner->layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
+    owner->layer.framebufferOnly=NO;owner->layer.maximumDrawableCount=2;owner->layer.allowsNextDrawableTimeout=YES;
+    owner->layer.displaySyncEnabled=![NSUserDefaults.standardUserDefaults boolForKey:@"LowLatencyPresentation"];
+    surface.layer=owner->layer;owner->surface=surface;
+    NRVideoDelegate* delegate=[NRVideoDelegate new];delegate.owner=owner.get();delegate.surface=surface;owner->delegate=delegate;owner->window.delegate=delegate;
+    delegate.mode=[[NSPopUpButton alloc]initWithFrame:NSZeroRect pullsDown:NO];
+    [delegate.mode addItemsWithTitles:@[@"自适应",@"实际大小 1:1",@"填充",@"拉伸",@"自定义画面倍率"]];
+    delegate.mode.target=delegate;delegate.mode.action=@selector(scale:);
+    delegate.zoom=[NSSlider sliderWithValue:100 minValue:25 maxValue:400 target:delegate action:@selector(zoomChanged:)];
+    [delegate.zoom.widthAnchor constraintEqualToConstant:110].active=YES;delegate.zoom.enabled=NO;
+    delegate.control=[NSButton checkboxWithTitle:@"键鼠控制" target:delegate action:@selector(controlChanged:)];delegate.control.enabled=NO;delegate.controlPreference=YES;
+    delegate.zoomValue=caption(@"100%");[delegate.zoomValue.widthAnchor constraintEqualToConstant:39].active=YES;
+    delegate.zoomGroup=row(@[delegate.zoom,delegate.zoomValue]);delegate.zoomGroup.hidden=YES;
+    delegate.full=button(@"全屏",delegate,@selector(fullscreen:));
+    delegate.clipboardMenu=[[NSPopUpButton alloc]initWithFrame:NSZeroRect pullsDown:YES];
+    [delegate.clipboardMenu addItemsWithTitles:@[@"剪贴板",@"发送本机文本",@"接收远端文本"]];
+    for(NSInteger i=1;i<=2;++i){
+        NSMenuItem* item=[delegate.clipboardMenu itemAtIndex:i];item.tag=i;item.target=delegate;item.action=@selector(clipboardAction:);
+    }
+    delegate.clipboardMenu.enabled=NO;
+    delegate.systemScaleMenu=[[NSPopUpButton alloc]initWithFrame:NSZeroRect pullsDown:YES];
+    [delegate.systemScaleMenu addItemWithTitle:@"系统缩放"];
+    delegate.systemScaleMenu.enabled=NO;
+    delegate.systemScaleMenu.toolTip=@"调整被控系统显示比例，不改变本地画面倍率";
+    delegate.audioMute=button(@"静音",delegate,@selector(toggleAudio:));delegate.audioMute.enabled=NO;
+    auto disconnect=button(@"断开桌面",delegate,@selector(disconnect:));disconnect.bezelColor=rgb(0xba4053);
+    // Both layouts use the very same live controls. No duplicated scale,
+    // permission, mute or input state to synchronize across transitions.
+    delegate.panelHeading=heading(@"远程控制",14);
+    delegate.panelStatus=caption(@"正在建立远程桌面...");
+    delegate.panelStatus.maximumNumberOfLines=4;delegate.panelStatus.selectable=YES;
+    delegate.panelStatus.lineBreakMode=NSLineBreakByTruncatingTail;
+    [delegate.panelStatus.widthAnchor constraintEqualToConstant:312].active=YES;
+    [delegate.panelStatus.heightAnchor constraintEqualToConstant:58].active=YES;
+    delegate.toolbarSpacer=spacer();
+    auto inputs=row(@[[NSButton checkboxWithTitle:@"拖拽平移" target:delegate action:@selector(panChanged:)],delegate.control]);
+    auto actions=row(@[delegate.audioMute,delegate.full,disconnect]);
+    auto toolbar=row(@[delegate.panelHeading,delegate.systemScaleMenu,caption(@"画面适配"),delegate.mode,delegate.zoomGroup,
+        delegate.toolbarSpacer,inputs,delegate.clipboardMenu,actions,delegate.panelStatus]);
+    toolbar.detachesHiddenViews=YES;toolbar.spacing=10;delegate.toolbar=toolbar;
+    delegate.panelHeading.hidden=YES;delegate.panelStatus.hidden=YES;
+    owner->status=caption(@"正在建立远程桌面...");owner->status.textColor=rgb(0xd6e0f0);
+    auto content=owner->window.contentView;content.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
+    content.wantsLayer=YES;content.layer.backgroundColor=rgb(0x172238).CGColor;
+    auto bar=painted(0xffffff);bar.translatesAutoresizingMaskIntoConstraints=NO;fill(bar,toolbar,12);
+    toolbar.translatesAutoresizingMaskIntoConstraints=NO;surface.translatesAutoresizingMaskIntoConstraints=NO;
+    owner->status.translatesAutoresizingMaskIntoConstraints=NO;
+    [content addSubview:surface];[content addSubview:owner->status];[content addSubview:bar positioned:NSWindowAbove relativeTo:surface];
+    delegate.toolbarBar=bar;delegate.statusLabel=owner->status;
+    auto capsule=[[NRFullscreenCapsule alloc]initWithFrame:NSMakeRect(0,0,56,18)];
+    capsule.bordered=NO;capsule.imagePosition=NSImageOnly;
+    capsule.image=[NSImage imageWithSystemSymbolName:@"chevron.down" accessibilityDescription:nil];
+    capsule.contentTintColor=NSColor.whiteColor;
+    capsule.wantsLayer=YES;capsule.layer.backgroundColor=[NSColor colorWithWhite:0.08 alpha:0.80].CGColor;
+    capsule.layer.cornerRadius=9;capsule.toolTip=@"点击展开远控菜单，左右拖动调整位置";
+    [capsule setAccessibilityLabel:@"展开远控菜单"];capsule.hidden=YES;
+    capsule.target=delegate;capsule.action=@selector(toggleImmersivePanel:);
+    __weak NRVideoDelegate* weakDelegate=delegate;
+    capsule.beginInteraction=^{
+        NRVideoDelegate* d=weakDelegate;
+        if(d&&d.owner){[d.surface releaseInput];[d.owner->window makeFirstResponder:d.capsule];}
+    };
+    capsule.moveBy=^(CGFloat delta,BOOL finished){[weakDelegate moveCapsule:delta finished:finished];};
+    delegate.capsule=capsule;
+    id saved=[NSUserDefaults.standardUserDefaults objectForKey:@"FullscreenCapsulePosition"];
+    CGFloat position=[saved isKindOfClass:NSNumber.class]?[saved doubleValue]:0.5;
+    delegate.capsulePosition=std::isfinite(position)?std::clamp(position,CGFloat(0),CGFloat(1)):0.5;
+    [content addSubview:capsule positioned:NSWindowAbove relativeTo:bar];
+    delegate.normalBarLayout=@[
+        [bar.heightAnchor constraintEqualToConstant:48],
+        [bar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [bar.topAnchor constraintEqualToAnchor:content.topAnchor]];
+    delegate.panelCenter=[bar.centerXAnchor constraintEqualToAnchor:content.leadingAnchor];
+    delegate.panelTop=[bar.topAnchor constraintEqualToAnchor:content.topAnchor constant:30];
+    delegate.panelWidth=[bar.widthAnchor constraintEqualToConstant:340];
+    delegate.panelBarLayout=@[delegate.panelCenter,delegate.panelTop,delegate.panelWidth];
+    [NSLayoutConstraint activateConstraints:delegate.normalBarLayout];
+    [NSLayoutConstraint activateConstraints:@[
+        [surface.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [surface.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [owner->status.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:10],
+        [owner->status.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-10],
+        [owner->status.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-8]]];
+    delegate.normalLayout=@[[surface.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
+        [surface.bottomAnchor constraintEqualToAnchor:owner->status.topAnchor constant:-8]];
+    delegate.fullscreenLayout=@[[surface.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [surface.bottomAnchor constraintEqualToAnchor:content.bottomAnchor]];
+    [NSLayoutConstraint activateConstraints:delegate.normalLayout];
+    [owner->window center];
+    [content layoutSubtreeIfNeeded];[surface updatePixels];
+    owner->hdrAvailable=hdr_screen(owner->window.screen);return owner.release();
+}
+NrMacVideoView* nr_mac_ui_video_open(const char* title,NrMacVideoCallback callback){
     __block NrMacVideoView* result=nullptr;
     main_sync(^{
-        auto owner=std::make_unique<NrMacVideoView>();owner->callback=callback;
-        id<MTLDevice> device=MTLCreateSystemDefaultDevice();if(!device)return;
-        owner->window=[[NSWindow alloc]initWithContentRect:NSMakeRect(0,0,1150,760)
-            styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable
-            backing:NSBackingStoreBuffered defer:NO];
-        owner->window.title=t;owner->window.minSize=NSMakeSize(1140,380);
-        owner->window.releasedWhenClosed=NO;owner->window.acceptsMouseMovedEvents=YES;
-        NRSurface* surface=[[NRSurface alloc]initWithFrame:NSMakeRect(0,0,100,100)];
-        surface.owner=owner.get();surface.wantsLayer=YES;
-        owner->layer=[CAMetalLayer layer];owner->layer.device=device;owner->layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
-        owner->layer.framebufferOnly=NO;owner->layer.maximumDrawableCount=2;owner->layer.allowsNextDrawableTimeout=YES;
-        owner->layer.displaySyncEnabled=![NSUserDefaults.standardUserDefaults boolForKey:@"LowLatencyPresentation"];
-        mainController.activeVideoLayer=owner->layer;
-        surface.layer=owner->layer;owner->surface=surface;
-        NRVideoDelegate* delegate=[NRVideoDelegate new];delegate.owner=owner.get();delegate.surface=surface;owner->delegate=delegate;owner->window.delegate=delegate;
-        delegate.mode=[[NSPopUpButton alloc]initWithFrame:NSZeroRect pullsDown:NO];
-        [delegate.mode addItemsWithTitles:@[@"自适应",@"实际大小 1:1",@"填充",@"拉伸",@"自定义画面倍率"]];
-        delegate.mode.target=delegate;delegate.mode.action=@selector(scale:);
-        delegate.zoom=[NSSlider sliderWithValue:100 minValue:25 maxValue:400 target:delegate action:@selector(zoomChanged:)];
-        [delegate.zoom.widthAnchor constraintEqualToConstant:110].active=YES;delegate.zoom.enabled=NO;
-        delegate.control=[NSButton checkboxWithTitle:@"键鼠控制" target:delegate action:@selector(controlChanged:)];delegate.control.enabled=NO;delegate.controlPreference=YES;
-        delegate.zoomValue=caption(@"100%");[delegate.zoomValue.widthAnchor constraintEqualToConstant:39].active=YES;
-        delegate.zoomGroup=row(@[delegate.zoom,delegate.zoomValue]);delegate.zoomGroup.hidden=YES;
-        delegate.full=button(@"全屏",delegate,@selector(fullscreen:));
-        delegate.clipboardMenu=[[NSPopUpButton alloc]initWithFrame:NSZeroRect pullsDown:YES];
-        [delegate.clipboardMenu addItemsWithTitles:@[@"剪贴板",@"发送本机文本",@"接收远端文本"]];
-        for(NSInteger i=1;i<=2;++i){
-            NSMenuItem* item=[delegate.clipboardMenu itemAtIndex:i];item.tag=i;item.target=delegate;item.action=@selector(clipboardAction:);
-        }
-        delegate.clipboardMenu.enabled=NO;
-        delegate.systemScaleMenu=[[NSPopUpButton alloc]initWithFrame:NSZeroRect pullsDown:YES];
-        [delegate.systemScaleMenu addItemWithTitle:@"系统缩放"];
-        delegate.systemScaleMenu.enabled=NO;
-        delegate.systemScaleMenu.toolTip=@"调整被控系统显示比例，不改变本地画面倍率";
-        delegate.audioMute=button(@"静音",delegate,@selector(toggleAudio:));delegate.audioMute.enabled=NO;
-        auto disconnect=button(@"断开桌面",delegate,@selector(disconnect:));disconnect.bezelColor=rgb(0xba4053);
-        auto toolbar=row(@[delegate.systemScaleMenu,caption(@"画面适配"),delegate.mode,delegate.zoomGroup,spacer(),
-            [NSButton checkboxWithTitle:@"拖拽平移" target:delegate action:@selector(panChanged:)],delegate.control,delegate.clipboardMenu,delegate.audioMute,delegate.full,disconnect]);
-        toolbar.detachesHiddenViews=YES;toolbar.spacing=10;
-        owner->status=caption(@"正在建立远程桌面...");owner->status.textColor=rgb(0xd6e0f0);
-        auto content=owner->window.contentView;content.appearance=[NSAppearance appearanceNamed:NSAppearanceNameAqua];
-        content.wantsLayer=YES;content.layer.backgroundColor=rgb(0x172238).CGColor;
-        auto bar=painted(0xffffff);bar.translatesAutoresizingMaskIntoConstraints=NO;fill(bar,toolbar,12);
-        toolbar.translatesAutoresizingMaskIntoConstraints=NO;surface.translatesAutoresizingMaskIntoConstraints=NO;
-        owner->status.translatesAutoresizingMaskIntoConstraints=NO;
-        [content addSubview:surface];[content addSubview:owner->status];[content addSubview:bar positioned:NSWindowAbove relativeTo:surface];
-        delegate.toolbarBar=bar;delegate.statusLabel=owner->status;
-        [NSLayoutConstraint activateConstraints:@[
-            [bar.heightAnchor constraintEqualToConstant:48],
-            [bar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-            [bar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-            [bar.topAnchor constraintEqualToAnchor:content.topAnchor],
-            [surface.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-            [surface.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-            [owner->status.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:10],
-            [owner->status.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-10],
-            [owner->status.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-8]]];
-        delegate.normalLayout=@[[surface.topAnchor constraintEqualToAnchor:bar.bottomAnchor],
-            [surface.bottomAnchor constraintEqualToAnchor:owner->status.topAnchor constant:-8]];
-        delegate.fullscreenLayout=@[[surface.topAnchor constraintEqualToAnchor:content.topAnchor],
-            [surface.bottomAnchor constraintEqualToAnchor:content.bottomAnchor]];
-        [NSLayoutConstraint activateConstraints:delegate.normalLayout];
-        [owner->window center];[owner->window makeKeyAndOrderFront:nil];[owner->window makeFirstResponder:surface];
-        [content layoutSubtreeIfNeeded];[surface updatePixels];owner->hdrAvailable=hdr_screen(owner->window.screen);result=owner.release();
+        result=nr_create_video_view(title,callback);if(!result)return;
+        mainController.activeVideoLayer=result->layer;
+        [result->window makeKeyAndOrderFront:nil];[result->window makeFirstResponder:result->surface];
+        [result->window.contentView layoutSubtreeIfNeeded];[(NRSurface*)result->surface updatePixels];
+        result->hdrAvailable=hdr_screen(result->window.screen);
     });
     return result;
 }
@@ -1308,12 +1488,16 @@ void nr_mac_ui_video_close(NrMacVideoView* v){if(!v)return;main_sync(^{
     v->visible=false;v->input=false;v->presentation->Invalidate();
     if(mainController.activeVideoLayer==v->layer)mainController.activeVideoLayer=nil;
     [(NRSurface*)v->surface releaseInput];
-    auto delegate=(NRVideoDelegate*)v->delegate;[delegate.chromeTimer invalidate];delegate.chromeTimer=nil;
+    auto delegate=(NRVideoDelegate*)v->delegate;[delegate closeImmersivePanel:NO];
     ((NRSurface*)v->surface).owner=nullptr;delegate.owner=nullptr;
     v->window.delegate=nil;[v->window close];delete v;
 });}
 void nr_mac_ui_video_status(NrMacVideoView* v,const char* text){if(!v)return;NSString* s=str(text);
-    main_sync(^{v->status.stringValue=s?:@"";});}
+    main_sync(^{
+        v->status.stringValue=s?:@"";
+        auto info=((NRVideoDelegate*)v->delegate).panelStatus;
+        info.stringValue=s?:@"";info.toolTip=info.stringValue;
+    });}
 void nr_mac_ui_video_input(NrMacVideoView* v,uint32_t enabled){if(!v)return;main_sync(^{
     auto d=(NRVideoDelegate*)v->delegate;
     if(!enabled)[d.surface releaseInput];

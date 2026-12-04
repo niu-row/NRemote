@@ -564,7 +564,7 @@ async Task ReceiveAsync(DeviceIdentity identity, TrustStore trust)
             if(withSuper)
             {
                 if(MacViewerProbe.Layout(window)!=0)throw new IOException("Immersive layout did not fill the content or restore correctly.");
-                Console.WriteLine("PASS Mac fullscreen layout: no reserved toolbar/status space; overlay does not resize video; normal layout restored.");
+                Console.WriteLine("PASS Mac fullscreen layout: explicit hide-menu/Dock policy, compact capsule, overlay hit routing and unchanged video dimensions; normal layout restored.");
                 async Task<PixelSize> Fullscreen(bool full)
                 {
                     if(MacViewerProbe.Fullscreen(window,full?1:0)<0)throw new IOException("Cannot change test viewer fullscreen.");
