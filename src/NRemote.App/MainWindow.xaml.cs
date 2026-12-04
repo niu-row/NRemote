@@ -20,7 +20,10 @@ public partial class MainWindow : Window
     private HostServer? _host;
     private FileTransferWindow? _hostFiles;
     private bool _connecting, _closing, _allowClose, _initialized, _hostChanging;
-    private bool _hostConnected;
+    private bool _hostConnected, _suspended;
+    private int _powerEpoch;
+    private Task _powerCleanup = Task.CompletedTask;
+    private CancellationTokenSource? _connectStop;
     private ResidentTray? _tray;
     private ApplicationPreferences? _preferences;
     internal bool HostEnabled => _host is not null;
@@ -71,11 +74,12 @@ public partial class MainWindow : Window
             _trust = new TrustStore(DeviceIdentity.DefaultDirectory);
             _preferences = new ApplicationPreferences(DeviceIdentity.DefaultDirectory);
             _tray = new ResidentTray(this);
+            Microsoft.Win32.SystemEvents.PowerModeChanged += PowerModeChanged;
             if (Environment.GetCommandLineArgs().Contains("--background", StringComparer.Ordinal)) Hide();
             LocalName.Text = _identity.Name;
             LocalIdentity.Text = "设备指纹  " + _identity.Id[..16] + "…";
             LocalAddresses.Text = string.Join("    ", LanNetwork.Interfaces().Select(x => x.Address.ToString()).Distinct());
-            try { _discovery = new DiscoveryService(_identity, () => _host?.IsRunning == true); }
+            try { _discovery = new DiscoveryService(_identity, () => _host?.CanAcceptConnections == true); }
             catch (SocketException ex) { StatusText.Text = "发现端口无法使用，仍可手动 IP 连接：" + ex.Message; }
             _refresh.Start();
             RefreshLists();
@@ -108,7 +112,7 @@ public partial class MainWindow : Window
 
     private void UpdateConnectionActions()
     {
-        var ready = !_connecting && !_closing && _identity is not null && _trust is not null;
+        var ready = !_connecting && !_closing && !_suspended && _identity is not null && _trust is not null;
         ConnectManual.IsEnabled = ready;
         ConnectSelected.IsEnabled = ready && DeviceGrid.SelectedItem is DeviceRow;
     }
@@ -146,9 +150,9 @@ public partial class MainWindow : Window
 
     private async void ToggleHost(object sender, RoutedEventArgs e) => await ToggleHostAsync();
 
-    private async Task ToggleHostAsync()
+    private async Task ToggleHostAsync(bool persist = true)
     {
-        if (_identity is null || _trust is null || _closing || _hostChanging) return;
+        if (_identity is null || _trust is null || _closing || _hostChanging || _suspended) return;
         _hostChanging = true;
         HostToggle.IsEnabled = false;
         try
@@ -169,7 +173,7 @@ public partial class MainWindow : Window
                         HostIndicator.Fill = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(147,160,179));
                         HostToggle.Content = "启用局域网被控";
                         HostToggle.Style = (Style)FindResource("PrimaryButton");
-                        _preferences?.SetHostEnabled(false);
+                        if (persist) _preferences?.SetHostEnabled(false);
                     }
                 }
             }
@@ -194,6 +198,7 @@ public partial class MainWindow : Window
                         HostState.Text = state.Status switch
                         {
                             "Listening" => "允许局域网连接 · 等待配对",
+                            "Suspended" => "系统休眠 · 暂停连接",
                             "AwaitingApproval" => $"等待本机确认 · {state.PeerName}",
                             "Connected" => $"已连接 · {state.PeerName}",
                             "Viewing" => $"正在共享桌面 · {state.PeerName}",
@@ -222,7 +227,7 @@ public partial class MainWindow : Window
                 }
                 HostToggle.Content = "停止被控服务";
                 HostToggle.Style = (Style)FindResource("DangerButton");
-                _preferences?.SetHostEnabled(true);
+                if (persist) _preferences?.SetHostEnabled(true);
                 StatusText.Text = "被控服务已启用。已长期授权的设备可直接连接。";
             }
         }
@@ -231,7 +236,7 @@ public partial class MainWindow : Window
         {
             _hostChanging = false;
             _tray?.Update(HostEnabled, HostConnected);
-            if (!_closing) HostToggle.IsEnabled = true;
+            if (!_closing) HostToggle.IsEnabled = !_suspended;
         }
     }
 
@@ -285,7 +290,9 @@ public partial class MainWindow : Window
 
     private async Task ConnectAsync(IPAddress address, string? expectedId, bool quick)
     {
-        if (_connecting || _closing || _identity is null || _trust is null) return;
+        if (_connecting || _closing || _suspended || _identity is null || _trust is null) return;
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+        _connectStop = attempt;
         _connecting = true;
         ConnectManual.IsEnabled = ConnectSelected.IsEnabled = false;
         StatusText.Text = $"正在连接 {address}，请在双方确认设备身份。";
@@ -293,8 +300,8 @@ public partial class MainWindow : Window
         try
         {
             session = await SessionClient.ConnectAsync(_identity, _trust, address, LanNetwork.ControlPort,
-                expectedId, ApproveOutgoingAsync, _lifetime.Token);
-            if (_closing) return;
+                expectedId, ApproveOutgoingAsync, attempt.Token);
+            if (_closing || _suspended || attempt.IsCancellationRequested) return;
             var window = new ConnectionWindow(session, _preferences!, ResumeAsync, quick);
             _connections.Add(window);
             window.Closed += (_, _) => _connections.Remove(window);
@@ -308,6 +315,7 @@ public partial class MainWindow : Window
         finally
         {
             if (session is not null) await session.DisposeAsync();
+            _connectStop = null;
             _connecting = false;
             UpdateConnectionActions();
         }
@@ -383,6 +391,67 @@ public partial class MainWindow : Window
         catch (Exception ex) { if (!_closing) CodecState.Text = "原生引擎检测失败：" + ex.Message; }
     }
 
+    private void PowerModeChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode is Microsoft.Win32.PowerModes.Suspend or Microsoft.Win32.PowerModes.Resume)
+            _ = Dispatcher.BeginInvoke(new Action(() => ApplyPowerMode(e.Mode == Microsoft.Win32.PowerModes.Suspend)));
+    }
+
+    private async void ApplyPowerMode(bool suspended)
+    {
+        if (_closing || _identity is null || _trust is null) return;
+        int epoch = ++_powerEpoch;
+        try
+        {
+            if (suspended)
+            {
+                _suspended = true;
+                HostToggle.IsEnabled = false;
+                _host?.SetSuspended(true);
+                _connectStop?.Cancel();
+                UpdateConnectionActions();
+                var closing = _connections.ToArray();
+                foreach (var window in closing) window.Close();
+                _powerCleanup = Task.WhenAll(_powerCleanup, Task.WhenAll(closing.Select(w => w.StopAsync())));
+                StatusText.Text = "系统休眠，远控连接已暂停。";
+                await _powerCleanup;
+                return;
+            }
+            if (_suspended)
+            {
+                try { await _powerCleanup; }
+                catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Power transition cleanup: {0}", ex.GetType().Name); }
+                if (_closing || epoch != _powerEpoch) return;
+                _powerCleanup = Task.CompletedTask;
+            }
+            if (_closing || epoch != _powerEpoch) return;
+            _suspended = false;
+            _host?.SetSuspended(false);
+            // The listener may have failed while the network interface was
+            // unavailable. Recreate it without changing the resident setting.
+            while (_hostChanging && !_closing && epoch == _powerEpoch) await Task.Delay(25);
+            if (_closing || epoch != _powerEpoch) return;
+            if (_host is { IsRunning: false }) await ToggleHostAsync(persist: false);
+            if (_host is null && _preferences?.HostEnabled == true && !DisplayGuardProtocol.RecoveryPending)
+                await ToggleHostAsync(persist: false);
+            if (_closing || epoch != _powerEpoch) return;
+            LocalAddresses.Text = string.Join("    ", LanNetwork.Interfaces().Select(x => x.Address.ToString()).Distinct());
+            if (_discovery is not null) await _discovery.ScanAsync(_lifetime.Token);
+            RefreshLists();
+            StatusText.Text = DisplayGuardProtocol.RecoveryPending ? "显示恢复待处理，请先恢复原显示配置。" : "系统已唤醒，局域网发现已刷新；可重新连接。";
+        }
+        catch (OperationCanceledException) when (_closing) { }
+        catch (Exception ex) { if (!_closing) StatusText.Text = "休眠恢复失败：" + ex.Message; }
+        finally
+        {
+            if (!_closing && epoch == _powerEpoch)
+            {
+                HostToggle.IsEnabled = !_suspended && !_hostChanging;
+                UpdateConnectionActions();
+            }
+        }
+    }
+
     private void OnClosing(object? sender, CancelEventArgs e)
     {
         if (_allowClose) return;
@@ -395,6 +464,7 @@ public partial class MainWindow : Window
     {
         if (_closing) return;
         _closing = true;
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= PowerModeChanged;
         _refresh.Stop();
         await _lifetime.CancelAsync();
         try
@@ -405,6 +475,7 @@ public partial class MainWindow : Window
                 window.Close();
                 await window.StopAsync();
             }
+            try { await _powerCleanup; } catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Power transition cleanup: {0}", ex.GetType().Name); }
             try { if (_host is not null) await _host.DisposeAsync(); }
             finally { if (_hostFiles is not null) await _hostFiles.StopAsync(); }
             if (_discovery is not null) await _discovery.DisposeAsync();

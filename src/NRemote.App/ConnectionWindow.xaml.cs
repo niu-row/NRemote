@@ -439,22 +439,41 @@ public partial class ConnectionWindow : Window
         _files.Activate();
     }
     private void Disconnect(object sender, RoutedEventArgs e) => Close();
-    private async void OnClosed(object? sender, EventArgs e) => await StopAsync();
+    private async void OnClosed(object? sender, EventArgs e)
+    {
+        try { await StopAsync(); }
+        catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Connection shutdown: {0}", ex.GetType().Name); }
+    }
     public Task StopAsync() => _stopTask ??= StopCoreAsync();
 
     private async Task StopCoreAsync()
     {
-        await _stop.CancelAsync();
-        if (_files is not null) await _files.StopAsync();
-        if (_desktop is not null)
+        try
         {
-            var desktop = _desktop;
-            await desktop.StopAsync();
-            desktop.Close();
+            try { await _stop.CancelAsync(); }
+            finally
+            {
+                try { if (_files is not null) await _files.StopAsync(); }
+                finally
+                {
+                    try
+                    {
+                        if (_desktop is not null)
+                        {
+                            var desktop = _desktop;
+                            try { await desktop.StopAsync(); }
+                            finally { desktop.Close(); }
+                        }
+                    }
+                    finally { if (_heartbeat is not null) await _heartbeat; }
+                }
+            }
         }
-        if (_heartbeat is not null) await _heartbeat;
-        await _session.DisposeAsync();
-        _stop.Dispose();
+        finally
+        {
+            try { await _session.DisposeAsync(); }
+            finally { _stop.Dispose(); }
+        }
     }
 
     private sealed record DisplayChoice(Display Display)

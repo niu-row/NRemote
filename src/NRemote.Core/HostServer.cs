@@ -22,6 +22,8 @@ public sealed class HostServer : IAsyncDisposable
     private FileTransferScope? _fileScope;
     private int _controlBusy;
     private readonly object _controlGate = new();
+    private bool _suspended;
+    private long _admissionEpoch;
     private CancellationTokenSource? _activeControl;
     private string? _activePeer;
     private sealed record Continuation(string Id, ByteString Token, long Revision, DateTimeOffset Expires);
@@ -50,6 +52,29 @@ public sealed class HostServer : IAsyncDisposable
 
     public IPEndPoint Endpoint => (IPEndPoint)_listener.LocalEndpoint;
     public bool IsRunning => Volatile.Read(ref _started) == 1 && Volatile.Read(ref _disposed) == 0 && _acceptLoop is { IsCompleted: false };
+
+    public bool CanAcceptConnections => IsRunning && !Volatile.Read(ref _suspended) && Volatile.Read(ref _recoveryRequired) == 0;
+
+    // A system suspend is an intentional local security boundary, not a
+    // transient network loss. Existing grants stay intact, but live leases,
+    // continuations and handshakes from the previous awake period do not.
+    public void SetSuspended(bool suspended)
+    {
+        lock (_controlGate)
+        {
+            if (_suspended == suspended || Volatile.Read(ref _disposed) != 0) return;
+            Volatile.Write(ref _suspended, suspended);
+            ++_admissionEpoch;
+            if (suspended)
+            {
+                _continuation = null;
+                _activeControl?.Cancel();
+                if (IsRunning) StateChanged?.Invoke(new("Suspended"));
+            }
+            else if (IsRunning && _controlBusy == 0 && Volatile.Read(ref _recoveryRequired) == 0)
+                StateChanged?.Invoke(new("Listening"));
+        }
+    }
 
     public void Start()
     {
@@ -84,8 +109,18 @@ public sealed class HostServer : IAsyncDisposable
                     client.Dispose();
                     continue;
                 }
+                long epoch;
+                lock (_controlGate)
+                {
+                    if (_suspended || Volatile.Read(ref _recoveryRequired) != 0)
+                    {
+                        client.Dispose();
+                        continue;
+                    }
+                    epoch = _admissionEpoch;
+                }
                 client.NoDelay = true;
-                _connections.Add(RouteAsync(client, remote, ct));
+                _connections.Add(RouteAsync(client, remote, epoch, ct));
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
@@ -118,7 +153,7 @@ public sealed class HostServer : IAsyncDisposable
 
     public void CancelFileTransfer() => Volatile.Read(ref _fileScope)?.CancelCurrent();
 
-    private async Task RouteAsync(TcpClient tcp, IPEndPoint endpoint, CancellationToken stop)
+    private async Task RouteAsync(TcpClient tcp, IPEndPoint endpoint, long epoch, CancellationToken stop)
     {
         using (tcp)
         {
@@ -131,6 +166,8 @@ public sealed class HostServer : IAsyncDisposable
                 if (id == _identity.Id) throw new AuthenticationException("Self-connection rejected.");
                 var first = await FrameCodec.ReadAsync(ssl, handshake.Token).ConfigureAwait(false);
                 handshake.CancelAfter(Timeout.InfiniteTimeSpan);
+                lock (_controlGate)
+                    if (_suspended || epoch != _admissionEpoch) return;
                 if (first.PayloadCase == Envelope.PayloadOneofCase.FileOpen)
                 {
                     var scope = Volatile.Read(ref _fileScope);
@@ -139,11 +176,15 @@ public sealed class HostServer : IAsyncDisposable
                     return;
                 }
                 var hello = SecureHandshake.ValidateHello(first);
-                if (Interlocked.CompareExchange(ref _controlBusy, 1, 0) != 0) return;
                 using var control = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 var revision = _trust.Revision(id);
                 bool handled = false;
-                lock (_controlGate) { _activeControl = control; _activePeer = id; }
+                lock (_controlGate)
+                {
+                    if (_suspended || epoch != _admissionEpoch || _controlBusy != 0) return;
+                    _controlBusy = 1;
+                    _activeControl = control; _activePeer = id;
+                }
                 try
                 {
                     if (hello.ResumeToken.Length != 0)
@@ -171,8 +212,8 @@ public sealed class HostServer : IAsyncDisposable
                     lock (_controlGate)
                     {
                         _activeControl = null; _activePeer = null;
-                        Volatile.Write(ref _controlBusy, 0);
-                        if (handled && Volatile.Read(ref _recoveryRequired) == 0 && !_stop.IsCancellationRequested)
+                        _controlBusy = 0;
+                        if (handled && !_suspended && Volatile.Read(ref _recoveryRequired) == 0 && !_stop.IsCancellationRequested)
                             StateChanged?.Invoke(new("Listening"));
                     }
                 }

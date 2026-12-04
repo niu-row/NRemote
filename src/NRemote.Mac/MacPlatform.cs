@@ -94,17 +94,24 @@ public static class MacPlatform
     }
 }
 
-public sealed class KeychainIdentityStore : IDeviceIdentityStore
+public sealed class KeychainIdentityStore(bool interactive = true, bool requireExisting = false) : IDeviceIdentityStore
 {
-    [DllImport(MacPlatform.Library)] private static extern int nr_mac_identity_load([Out] byte[] data, uint capacity, out uint count);
-    [DllImport(MacPlatform.Library)] private static extern int nr_mac_identity_create(byte[] data, uint count);
+    [DllImport(MacPlatform.Library)] private static extern int nr_mac_identity_load([Out] byte[] data, uint capacity, out uint count, uint interactive);
+    [DllImport(MacPlatform.Library)] private static extern int nr_mac_identity_create(byte[] data, uint count, uint interactive);
     public byte[]? Load()
     {
         var buffer = new byte[65536];
         try
         {
-            var code = nr_mac_identity_load(buffer, (uint)buffer.Length, out var length);
-            if (code == 1) return null;
+            var code = nr_mac_identity_load(buffer, (uint)buffer.Length, out var length, interactive ? 1u : 0u);
+            if (code == 1)
+            {
+                if (requireExisting)
+                    throw new InvalidOperationException("找不到原设备身份，但仍存在配对记录。请恢复原钥匙串身份，不会自动生成新身份。");
+                return null;
+            }
+            if (code is -25308 or -25293 or -128)
+                throw new InvalidOperationException("设备身份需要 macOS 钥匙串授权。请点击授权按钮并完成系统确认。");
             MacPlatform.Check(code, "Reading device identity from Keychain");
             return buffer[..checked((int)length)];
         }
@@ -113,7 +120,7 @@ public sealed class KeychainIdentityStore : IDeviceIdentityStore
     public void Create(ReadOnlySpan<byte> pfx)
     {
         var bytes = pfx.ToArray();
-        try { MacPlatform.Check(nr_mac_identity_create(bytes, (uint)bytes.Length), "Creating device identity in Keychain"); }
+        try { MacPlatform.Check(nr_mac_identity_create(bytes, (uint)bytes.Length, interactive ? 1u : 0u), "Creating device identity in Keychain"); }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 }

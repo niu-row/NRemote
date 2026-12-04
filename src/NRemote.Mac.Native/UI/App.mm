@@ -110,6 +110,7 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
 @property(nonatomic) BOOL dpi;
 @property(nonatomic) BOOL virtualScreen;
 @property(nonatomic) BOOL terminating;
+@property(nonatomic) NSInteger startupState;
 @end
 @implementation NRMain
 -(void)emit:(int32_t)kind text:(NSString*)text a:(int64_t)a b:(int64_t)b {
@@ -183,9 +184,9 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
     _localName=heading(NSProcessInfo.processInfo.hostName,15);_localName.textColor=NSColor.whiteColor;
     _localName.maximumNumberOfLines=2;_localName.lineBreakMode=NSLineBreakByTruncatingTail;
     _localAddresses=caption(@"");_localAddresses.textColor=rgb(0xaebbd0);
-    _hostState=caption(@"被控服务未启用");_hostState.textColor=NSColor.whiteColor;
+    _hostState=caption(_startupState==3?@"被控服务未启用":@"正在初始化设备身份");_hostState.textColor=NSColor.whiteColor;
     _hostDot=painted(0x93a0b3,4);[_hostDot.widthAnchor constraintEqualToConstant:8].active=YES;[_hostDot.heightAnchor constraintEqualToConstant:8].active=YES;
-    _hostButton=primary(@"启用局域网被控",self,@selector(toggleHost:));
+    _hostButton=primary(_startupState==3?@"启用局域网被控":@"正在初始化...",self,@selector(toggleHost:));
     auto explanation=caption(@"关闭窗口后继续运行");explanation.textColor=rgb(0xaebbd0);
     auto hostStack=column(@[localTitle,_localName,_localAddresses,row(@[_hostDot,_hostState]),_hostButton,explanation]);hostStack.spacing=10;
     fill(hostCard,hostStack,13);
@@ -364,8 +365,13 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
     _engineEmpty=engineEmpty;fill(panels,_enginePanel,0);
     [self updateEnabled];[self updatePermissionState];
     [_window center];[_window makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
+    auto center=NSWorkspace.sharedWorkspace.notificationCenter;
+    [center addObserver:self selector:@selector(systemWillSleep:) name:NSWorkspaceWillSleepNotification object:nil];
+    [center addObserver:self selector:@selector(systemDidWake:) name:NSWorkspaceDidWakeNotification object:nil];
     [self emit:1 text:@"" a:0 b:0];
 }
+-(void)systemWillSleep:(NSNotification*)note{[self emit:19 text:@"" a:0 b:0];}
+-(void)systemDidWake:(NSNotification*)note{[self emit:20 text:@"" a:0 b:0];}
 -(void)updatePermissionState {
     auto mask=nr_mac_permissions();
     _permissionState.stringValue=[NSString stringWithFormat:@"屏幕录制：%@\n辅助功能：%@",mask&1?@"已授权":@"未授权",mask&2?@"已授权":@"未授权"];
@@ -384,7 +390,7 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
     return i>=0&&i<(NSInteger)_trustRows.count?_trustRows[i]:nil;
 }
 -(void)updateTrustActions {
-    BOOL enabled=[self selectedTrusted]!=nil;
+    BOOL enabled=_startupState==3&&[self selectedTrusted]!=nil;
     _fingerprintButton.enabled=enabled;_revokeButton.enabled=enabled;_manageAccessButton.enabled=enabled;
 }
 -(void)setTrusted:(NSArray<NSDictionary*>*)values {
@@ -480,17 +486,19 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
         if([values[i][@"id"] isEqual:previous[@"id"]]&&[values[i][@"address"] isEqual:previous[@"address"]]){selected=i;break;}
     if(selected>=0)[_devices selectRowIndexes:[NSIndexSet indexSetWithIndex:selected] byExtendingSelection:NO];
     else [_devices deselectAll:nil];
-    _selectedConnect.enabled=!_hasPeer&&!_connecting&&selected>=0;
+    _selectedConnect.enabled=_startupState==3&&!_hasPeer&&!_connecting&&selected>=0;
     if(![manual isEqualToString:previous[@"address"]])_ip.stringValue=manual;
 }
 -(void)updateEnabled{
-    _connectButton.enabled=!_hasPeer&&!_connecting;_ip.enabled=!_hasPeer&&!_connecting;
-    _devices.enabled=!_connecting;
+    BOOL ready=_startupState==3;
+    _hostButton.enabled=ready||_startupState==2;
+    _connectButton.enabled=ready&&!_hasPeer&&!_connecting;_ip.enabled=ready&&!_hasPeer&&!_connecting;
+    _devices.enabled=ready&&!_connecting;
     _cancelConnect.hidden=!_connecting;_connectButton.title=_connecting?@"连接中…":@"连接";
     _disconnectButton.enabled=_hasPeer;_fileMenu.enabled=_hasPeer&&_fileSupported&&!_fileBusy;
     _desktopButton.enabled=_hasPeer&&_hasStream&&_displays.numberOfItems>0&&!_viewerActive;
     _desktopButton.title=_viewerActive?@"远程桌面进行中":@"开始远程桌面";
-    _selectedConnect.enabled=!_hasPeer&&!_connecting&&[self selectedDevice]!=nil;
+    _selectedConnect.enabled=ready&&!_hasPeer&&!_connecting&&[self selectedDevice]!=nil;
     [self updatePage];
     _displays.enabled=_desktopButton.enabled;_fps.enabled=_desktopButton.enabled;_bitrate.enabled=_desktopButton.enabled;
     _control.enabled=_desktopButton.enabled;
@@ -519,13 +527,16 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
     if(!_superScreen.enabled)_superScreen.state=NSControlStateValueOff;
 }
 -(void)followChanged:(id)sender{[self updateEnabled];}
--(void)toggleHost:(id)sender{[self emit:2 text:@"" a:!_hostRunning b:0];}
+-(void)toggleHost:(id)sender{
+    if(_startupState==2){_startupState=1;_hostButton.title=@"等待系统授权…";[self updateEnabled];[self emit:18 text:@"" a:0 b:0];return;}
+    if(_startupState==3)[self emit:2 text:@"" a:!_hostRunning b:0];
+}
 -(void)scan:(id)sender{[self emit:3 text:@"" a:0 b:0];}
 -(void)screenPermission:(id)sender{nr_mac_request_permission(1);}
 -(void)inputPermission:(id)sender{nr_mac_request_permission(2);}
 -(void)selectDevice:(id)sender{
     NSDictionary* selected=[self selectedDevice];
-    _selectedConnect.enabled=!_hasPeer&&!_connecting&&selected!=nil;
+    _selectedConnect.enabled=_startupState==3&&!_hasPeer&&!_connecting&&selected!=nil;
     if(selected)_ip.stringValue=selected[@"address"];
 }
 -(void)connectSelected:(id)sender{
@@ -538,7 +549,7 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
 }
 -(void)connect:(id)sender{[self connectQuick:YES];}
 -(void)connectQuick:(BOOL)quick{
-    if(_hasPeer||_connecting)return;
+    if(_startupState!=3||_hasPeer||_connecting)return;
     NSDictionary* selected=[self selectedDevice];
     NSString* address=[_ip.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if(!address.length)return;
@@ -638,13 +649,23 @@ static NRFilePanel* filePanel(int32_t role){
 }
 
 
-int32_t nr_mac_ui_run(NrMacUiCallback callback){
+int32_t nr_mac_ui_run(NrMacUiCallback callback,uint32_t deferred_identity){
     if(!NSThread.isMainThread||!callback)return -1;
     @autoreleasepool {
         [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        mainController=[NRMain new];mainController.callback=callback;NSApp.delegate=mainController;
-        [NSApp run];NSApp.delegate=nil;mainController=nil;return 0;
+        mainController=[NRMain new];mainController.callback=callback;mainController.startupState=deferred_identity?1:3;NSApp.delegate=mainController;
+        [NSApp run];[NSWorkspace.sharedWorkspace.notificationCenter removeObserver:mainController];NSApp.delegate=nil;mainController=nil;return 0;
     }
+}
+void nr_mac_ui_startup(int32_t state,const char* message){
+    NSString* s=str(message);dispatch_async(dispatch_get_main_queue(),^{
+        if(!mainController||mainController.terminating)return;
+        mainController.startupState=state;
+        mainController.status.stringValue=s?:@"";
+        mainController.hostState.stringValue=state==3?@"被控服务未启用":state==2?@"设备身份未就绪":@"等待设备身份";
+        mainController.hostButton.title=state==3?@"启用局域网被控":state==2?@"授权设备身份 / 重试":@"正在初始化…";
+        [mainController updateEnabled];
+    });
 }
 void nr_mac_ui_status(const char* text){NSString* s=str(text);dispatch_async(dispatch_get_main_queue(),^{mainController.status.stringValue=s?:@"";});}
 void nr_mac_ui_host(int32_t running,const char* state){

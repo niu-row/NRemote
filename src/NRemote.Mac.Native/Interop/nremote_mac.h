@@ -36,8 +36,8 @@ NR_MAC_API int32_t nr_mac_displays(NrMacDisplay* items,uint32_t capacity,uint32_
 NR_MAC_API int32_t nr_mac_modes(uint32_t id,NrMacMode* items,uint32_t capacity,uint32_t* count);
 NR_MAC_API uint32_t nr_mac_permissions(void);
 NR_MAC_API void nr_mac_request_permission(uint32_t permission);
-NR_MAC_API int32_t nr_mac_identity_load(uint8_t* data,uint32_t capacity,uint32_t* count);
-NR_MAC_API int32_t nr_mac_identity_create(const uint8_t* data,uint32_t count);
+NR_MAC_API int32_t nr_mac_identity_load(uint8_t* data,uint32_t capacity,uint32_t* count,uint32_t interactive);
+NR_MAC_API int32_t nr_mac_identity_create(const uint8_t* data,uint32_t count,uint32_t interactive);
 NR_MAC_API int32_t nr_mac_input_open(const NrMacDisplay* display,NrMacInput** result);
 NR_MAC_API int32_t nr_mac_input_send(NrMacInput* input,const NrMacInputEvent* events,uint32_t count);
 NR_MAC_API void nr_mac_input_close(NrMacInput* input);
@@ -45,7 +45,8 @@ NR_MAC_API void nr_mac_input_close(NrMacInput* input);
 // UI callbacks are delivered on AppKit's main thread. Text is borrowed only
 // for the duration of the callback. IDs and strings never confer permission.
 typedef void (*NrMacUiCallback)(int32_t kind,const char* text,int64_t a,int64_t b);
-NR_MAC_API int32_t nr_mac_ui_run(NrMacUiCallback callback);
+NR_MAC_API int32_t nr_mac_ui_run(NrMacUiCallback callback,uint32_t deferred_identity);
+NR_MAC_API void nr_mac_ui_startup(int32_t state,const char* message);
 NR_MAC_API void nr_mac_ui_status(const char* text);
 NR_MAC_API void nr_mac_ui_host(int32_t running,const char* state);
 NR_MAC_API void nr_mac_ui_devices(const char* json);

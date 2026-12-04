@@ -16,6 +16,27 @@ uint32_t refresh(CGDisplayModeRef mode) {
     auto rate=CGDisplayModeGetRefreshRate(mode);
     return rate>0 && rate<=1000 ? uint32_t(std::lround(rate*1000)) : 60000u;
 }
+// The existing identity is stored in the file-based login keychain, whose
+// ACL prompts are not reliably governed by data-protection LAContext.
+// Only identity initialization uses this scoped, process-local setting.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+class KeychainInteraction final {
+    Boolean previous_=true;
+    bool restore_=false;
+public:
+    OSStatus status=errSecSuccess;
+    explicit KeychainInteraction(bool interactive){
+        if(interactive)return;
+        status=SecKeychainGetUserInteractionAllowed(&previous_);
+        if(status==errSecSuccess&&previous_){
+            status=SecKeychainSetUserInteractionAllowed(false);
+            restore_=status==errSecSuccess;
+        }
+    }
+    ~KeychainInteraction(){if(restore_)SecKeychainSetUserInteractionAllowed(previous_);}
+};
+#pragma clang diagnostic pop
 NSDictionary* identity_query() {
     return @{(__bridge id)kSecClass:(__bridge id)kSecClassGenericPassword,
              (__bridge id)kSecAttrService:@"org.nremote.device.identity",
@@ -91,10 +112,12 @@ void nr_mac_request_permission(uint32_t permission) {
             (__bridge id)kAXTrustedCheckOptionPrompt:@YES});
     });
 }
-int32_t nr_mac_identity_load(uint8_t* data,uint32_t capacity,uint32_t* count) {
+int32_t nr_mac_identity_load(uint8_t* data,uint32_t capacity,uint32_t* count,uint32_t interactive) {
     @autoreleasepool {
         if(!data||!count||capacity<65536)return errSecParam;
         *count=0;
+        KeychainInteraction interaction(interactive!=0);
+        if(interaction.status!=errSecSuccess)return interaction.status;
         NSMutableDictionary* q=[identity_query() mutableCopy];
         q[(__bridge id)kSecReturnData]=@YES;q[(__bridge id)kSecMatchLimit]=(__bridge id)kSecMatchLimitOne;
         CFTypeRef result=nullptr;
@@ -108,9 +131,11 @@ int32_t nr_mac_identity_load(uint8_t* data,uint32_t capacity,uint32_t* count) {
         memcpy(data,CFDataGetBytePtr(bytes),size);*count=uint32_t(size);CFRelease(result);return 0;
     }
 }
-int32_t nr_mac_identity_create(const uint8_t* data,uint32_t count) {
+int32_t nr_mac_identity_create(const uint8_t* data,uint32_t count,uint32_t interactive) {
     @autoreleasepool {
         if(!data||!count||count>65536)return errSecParam;
+        KeychainInteraction interaction(interactive!=0);
+        if(interaction.status!=errSecSuccess)return interaction.status;
         NSMutableDictionary* q=[identity_query() mutableCopy];
         q[(__bridge id)kSecValueData]=[NSData dataWithBytes:data length:count];
         q[(__bridge id)kSecAttrLabel]=@"NRemote device identity";

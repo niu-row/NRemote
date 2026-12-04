@@ -13,14 +13,15 @@ internal sealed class NRemoteApplication : IDisposable
     private readonly DeviceIdentity _identity;
     private readonly TrustStore _trust;
     private readonly ApplicationPreferences _preferences;
-    private readonly MacUi.Callback _callback;
     private readonly CancellationTokenSource _lifetime=new();
     private readonly SemaphoreSlim _operations=new(1,1);
     private readonly object _connectGate=new();
     private CancellationTokenSource? _connectAttempt;
     private readonly ConcurrentDictionary<long,TaskCompletionSource<int>> _approvals=new();
     private long _approvalId;
-    private int _closing;
+    private int _closing,_suspended;
+    private readonly object _powerGate=new();
+    private long _powerEpoch;
     private HostServer? _host;
     private DiscoveryService? _discovery;
     private Task? _discoverMonitor;
@@ -39,16 +40,15 @@ internal sealed class NRemoteApplication : IDisposable
     private CancellationTokenSource? _fileStop;
     private Task? _fileTask;
 
-    public NRemoteApplication()
+    public NRemoteApplication(bool interactive)
     {
-        _identity=DeviceIdentity.LoadOrCreate(new KeychainIdentityStore());
-        _trust=new TrustStore(MacPlatform.DataDirectory);
-        _preferences=new ApplicationPreferences(MacPlatform.DataDirectory);
-        _callback=OnUi;
+        var directory=MacPlatform.DataDirectory;
+        _trust=new TrustStore(directory);
+        _preferences=new ApplicationPreferences(directory);
+        _identity=DeviceIdentity.LoadOrCreate(new KeychainIdentityStore(interactive,requireExisting:_trust.Snapshot().Length!=0));
     }
-    public int Run()=>MacUi.Run(_callback);
 
-    private void OnUi(int kind,nint text,long a,long b)
+    internal void OnUi(int kind,nint text,long a,long b)
     {
         try
         {
@@ -74,6 +74,7 @@ internal sealed class NRemoteApplication : IDisposable
                 _=Task.Run(ShutdownAsync);return;
             }
             if(Volatile.Read(ref _closing)!=0)return;
+            if(kind is 19 or 20){PowerChanged(kind==19);return;}
             string value=Marshal.PtrToStringUTF8(text)??"";
             if(kind==5){CancelConnectAttempt();_controllerStop?.Cancel();_viewer?.Cancel();}
             if(kind==4)
@@ -105,20 +106,22 @@ internal sealed class NRemoteApplication : IDisposable
         {
             if(_lifetime.IsCancellationRequested)return;
             attempt?.Token.ThrowIfCancellationRequested();
+            if(Volatile.Read(ref _suspended)!=0&&kind is not (1 or 5 or 17))
+                throw new InvalidOperationException("系统休眠恢复中，请稍后连接。");
             switch(kind)
             {
                 case 1:
                     MacUi.Local(_identity.Name,string.Join(" · ",LanNetwork.Interfaces().Select(x=>x.Address.ToString()).Distinct()));
                     try
                     {
-                        _discovery=new DiscoveryService(_identity,()=>_host?.IsRunning==true);
+                        _discovery=new DiscoveryService(_identity,()=>_host?.CanAcceptConnections==true);
                         MacUi.Status(MacMedia.Available?"局域网发现已启动。主控与被控均可使用。":"局域网发现已启动。原生媒体组件未就绪。");
                     }
                     catch(System.Net.Sockets.SocketException ex){MacUi.Status("发现端口无法使用，仍可通过 IP 连接："+ex.Message);}
                     _discoverMonitor=MonitorDiscoveryAsync(_lifetime.Token);
                     if(MacDisplayGuardProtocol.RecoveryPending)
                         MacUi.Status("存在待恢复的显示记录，请在“本机显示与引擎”页恢复。");
-                    else if(_preferences.HostEnabled)StartHost();
+                    else if(_preferences.HostEnabled&&Volatile.Read(ref _suspended)==0)StartHost();
                     break;
                 case 2:if(a!=0)StartHost();else await StopHostAsync();break;
                 case 3:if(_discovery is not null)await _discovery.ScanAsync(_lifetime.Token);break;
@@ -269,13 +272,21 @@ internal sealed class NRemoteApplication : IDisposable
             MacUi.Host(host.IsRunning?1:0,state.Status switch
             {
                 "Listening"=>"等待局域网连接","AwaitingApproval"=>"等待授权",
+                "Suspended"=>"系统休眠 · 暂停连接",
                 "Connected"=>"已连接 · "+state.PeerName,"Viewing"=>"正在共享 · "+state.PeerName,
                 "Controlling"=>"正在被控 · "+state.PeerName,"ListenerFailed"=>"被控监听失败",
                 "DisplayRecoveryRequired"=>"需要本机恢复显示 · 请恢复后重新启用被控服务",
                 _=>state.Status
             });
         };
-        try{host.Start();_host=host;}
+        try
+        {
+            lock(_powerGate)
+            {
+                if(Volatile.Read(ref _suspended)!=0)throw new InvalidOperationException("系统休眠恢复中。");
+                host.Start();_host=host;
+            }
+        }
         catch{_ = host.DisposeAsync();throw;}
         _preferences.SetHostEnabled(true);
         if(!MacPlatform.Permissions.HasFlag(MacPermissions.ScreenRecording))
@@ -283,12 +294,63 @@ internal sealed class NRemoteApplication : IDisposable
     }
     private async Task StopHostAsync(bool persist=true)
     {
-        var host=_host;_host=null;
+        HostServer? host;
+        lock(_powerGate){host=_host;_host=null;}
         if(host is not null)await host.DisposeAsync();
         if(persist)_preferences.SetHostEnabled(false);
         _hostPeer=null;
         MacUi.Host(0,"被控服务未启用");
     }
+    private void PowerChanged(bool suspended)
+    {
+        long epoch;
+        lock(_powerGate)
+        {
+            epoch=++_powerEpoch;
+            if(suspended)
+            {
+                Volatile.Write(ref _suspended,1);
+                _host?.SetSuspended(true);
+            }
+        }
+        if(suspended)
+        {
+            CancelConnectAttempt();
+            try{_controllerStop?.Cancel();}catch(ObjectDisposedException){}
+            try{_viewer?.Cancel();}catch(ObjectDisposedException){}
+        }
+        _=Task.Run(()=>HandlePowerAsync(suspended,epoch));
+    }
+
+    private async Task HandlePowerAsync(bool suspended,long epoch)
+    {
+        try{await _operations.WaitAsync(_lifetime.Token);}
+        catch(OperationCanceledException){return;}
+        catch(ObjectDisposedException){return;}
+        try
+        {
+            if(_lifetime.IsCancellationRequested)return;
+            lock(_powerGate)if(epoch!=_powerEpoch)return;
+            if(Volatile.Read(ref _suspended)!=0)await StopControllerAsync();
+            if(suspended)return;
+            lock(_powerGate)
+            {
+                if(epoch!=_powerEpoch)return;
+                Volatile.Write(ref _suspended,0);
+                _host?.SetSuspended(false);
+            }
+            if(_host is {IsRunning:false})await StopHostAsync(false);
+            if(_host is null&&_preferences.HostEnabled&&!MacDisplayGuardProtocol.RecoveryPending&&Volatile.Read(ref _suspended)==0)
+                StartHost();
+            MacUi.Local(_identity.Name,string.Join(" · ",LanNetwork.Interfaces().Select(x=>x.Address.ToString()).Distinct()));
+            if(_discovery is not null)await _discovery.ScanAsync(_lifetime.Token);
+            MacUi.Status(MacDisplayGuardProtocol.RecoveryPending?"显示恢复待处理，请先恢复原显示配置。":"系统已唤醒，局域网发现已刷新；可重新连接。");
+        }
+        catch(OperationCanceledException) when(_lifetime.IsCancellationRequested){}
+        catch(Exception ex){if(!_lifetime.IsCancellationRequested)MacUi.Status("休眠恢复失败："+ex.Message);}
+        finally{_operations.Release();}
+    }
+
     private async Task MonitorDiscoveryAsync(CancellationToken ct)
     {
         using var timer=new PeriodicTimer(TimeSpan.FromSeconds(2));
@@ -355,7 +417,7 @@ internal sealed class NRemoteApplication : IDisposable
         {
             if(!ReferenceEquals(_control,failed))return;
             if(_viewer?.Stable==true)_resumeBudget=4;
-            bool retry=_resumeBudget>0 && _controllerStop?.IsCancellationRequested==false && failed.CanResume &&
+            bool retry=Volatile.Read(ref _suspended)==0 && _resumeBudget>0 && _controllerStop?.IsCancellationRequested==false && failed.CanResume &&
                 _trust.Contains(failed.PeerId) && _viewer is {UserClosed:false} &&
                 (_viewerTask is {IsCompleted:false}||_viewer.RetryableFailure) && _activePreset is not null;
             var preset=_activePreset;
@@ -484,20 +546,40 @@ internal sealed class NRemoteApplication : IDisposable
     }
     private async Task StopControllerAsync(bool abort=false)
     {
-        _controllerStop?.Cancel();
-        _viewer?.Cancel();
-        if(abort&&_control is { } lost)await lost.AbortAsync();
-        if(_fileTask is not null)await _fileTask;
-        _fileTask=null;
-        if(_viewerTask is not null)await _viewerTask;
-        _viewer?.Dispose();_viewer=null;_viewerTask=null;
-        if(_heartbeat is not null)await _heartbeat;
-        _heartbeat=null;
-        if(_control is { } control)await control.DisposeAsync();
-        _control=null;
-        _activePreset=null;
-        _controllerStop?.Dispose();_controllerStop=null;
-        MacUi.Peer(null);
+        try
+        {
+            try{_controllerStop?.Cancel();}
+            finally{_viewer?.Cancel();}
+            try
+            {
+                if(abort&&_control is { } lost)await lost.AbortAsync();
+            }
+            finally
+            {
+                try{if(_fileTask is not null)await _fileTask;}
+                finally
+                {
+                    _fileTask=null;
+                    try{if(_viewerTask is not null)await _viewerTask;}
+                    finally
+                    {
+                        _viewer?.Dispose();_viewer=null;_viewerTask=null;
+                        if(_heartbeat is not null)await _heartbeat;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            _heartbeat=null;
+            try{if(_control is { } control)await control.DisposeAsync();}
+            finally
+            {
+                _control=null;_activePreset=null;
+                _controllerStop?.Dispose();_controllerStop=null;
+                MacUi.Peer(null);
+            }
+        }
     }
     private async Task ShutdownAsync()
     {
@@ -513,6 +595,6 @@ internal sealed class NRemoteApplication : IDisposable
     }
     public void Dispose()
     {
-        _identity.Dispose();_lifetime.Dispose();_operations.Dispose();GC.KeepAlive(_callback);
+        _identity.Dispose();_lifetime.Dispose();_operations.Dispose();
     }
 }

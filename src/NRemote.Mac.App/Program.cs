@@ -50,7 +50,6 @@ if(args is ["--inspect"])
 }
 try
 {
-    using var app=new NRemoteApplication();
-    return app.Run();
+    return new MacStartup().Run();
 }
 catch(Exception ex){Console.Error.WriteLine(ex.Message);return 1;}

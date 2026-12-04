@@ -13,7 +13,9 @@ internal static class MacUi
     internal delegate void Callback(int kind,nint text,long a,long b);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     internal delegate void VideoCallback(int kind,int x,int y,uint code,int value,nint raster);
-    [DllImport(Library,EntryPoint="nr_mac_ui_run")] internal static extern int Run(Callback callback);
+    [DllImport(Library,EntryPoint="nr_mac_ui_run")] private static extern int RunNative(Callback callback,uint deferredIdentity);
+    internal static int Run(Callback callback,bool deferredIdentity=false)=>RunNative(callback,deferredIdentity?1u:0u);
+    [DllImport(Library,EntryPoint="nr_mac_ui_startup")] internal static extern void Startup(int state,[MarshalAs(UnmanagedType.LPUTF8Str)] string message);
     [DllImport(Library,EntryPoint="nr_mac_ui_status")] internal static extern void Status([MarshalAs(UnmanagedType.LPUTF8Str)] string message);
     [DllImport(Library,EntryPoint="nr_mac_ui_host")] internal static extern void Host(int enabled,[MarshalAs(UnmanagedType.LPUTF8Str)] string message);
     [DllImport(Library,EntryPoint="nr_mac_ui_devices")] private static extern void SetDevices([MarshalAs(UnmanagedType.LPUTF8Str)] string json);

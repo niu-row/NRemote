@@ -5,6 +5,7 @@ root="$PWD"
 [[ "$(uname -s)" == Darwin ]] || { echo "macOS is required." >&2; exit 1; }
 configuration=Release
 test_native=false
+sign_identity="${NREMOTE_SIGN_IDENTITY:--}"
 while (($#)); do
     case "$1" in
         --debug) configuration=Debug ;;
@@ -42,8 +43,8 @@ for entry in 'libdatachannel:libdatachannel/LICENSE' 'libjuice:libdatachannel/de
     name="${entry%%:*}"; path="${entry#*:}"
     cp "$deps/$path" "$bundle/Contents/Resources/licenses/$name.txt"
 done
-for binary in "$bundle/Contents/MacOS/"*.dylib; do codesign --force --sign - "$binary" >/dev/null; done
-codesign --force --sign - "$bundle"
+for binary in "$bundle/Contents/MacOS/"*.dylib; do codesign --force --sign "$sign_identity" "$binary" >/dev/null; done
+codesign --force --sign "$sign_identity" "$bundle"
 codesign --verify --deep --strict "$bundle"
 mkdir -p "$(dirname "$app")"
 # Only replace our generated output, never an installed or running app.

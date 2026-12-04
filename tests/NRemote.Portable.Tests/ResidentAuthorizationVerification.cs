@@ -135,6 +135,39 @@ internal static class ResidentAuthorizationVerification
             await Denied(() => Resume(a, at, stopped));
             await stopped.DisposeAsync();
 
+            var sleeping = await Connect(a, at);
+            host.SetSuspended(true);
+            Check(host.IsRunning && !host.CanAcceptConnections, "Suspended listener advertised availability.");
+            await Denied(() => Connect(a, at));
+            host.SetSuspended(false);
+            await Idle();
+            Check(host.CanAcceptConnections && bt.Allows(a.Id, DeviceAccess.Connect), "Wake did not preserve the durable grant.");
+            await Denied(() => Resume(a, at, sleeping));
+            await sleeping.DisposeAsync();
+
+            // Finish TLS before sleeping but withhold Hello until after wake.
+            // Such a connection must not be admitted into the new awake epoch.
+            using (var oldTcp = new System.Net.Sockets.TcpClient())
+            {
+                await oldTcp.ConnectAsync(IPAddress.Loopback, host.Endpoint.Port, ct);
+                await using var oldTls = await SecureHandshake.AuthenticateClientAsync(oldTcp, a, b.Id, ct);
+                host.SetSuspended(true);
+                host.SetSuspended(false);
+                await Idle();
+                try
+                {
+                    await FrameCodec.WriteAsync(oldTls, new Envelope { Hello = SecureHandshake.NewHello(a) }, ct);
+                    await FrameCodec.ReadAsync(oldTls, ct);
+                    throw new InvalidOperationException("Pre-sleep handshake was admitted after wake.");
+                }
+                catch (Exception ex) when (ex is IOException or AuthenticationException or System.Net.Sockets.SocketException) { }
+            }
+            var afterWake = await Connect(a, at);
+            await afterWake.PingAsync(ct);
+            await afterWake.DisposeAsync();
+            await Idle();
+            Check(prompts==0, "Wake changed persistent authorization or prompted for it again.");
+
             var once = await Connect(c, other);
             Check(prompts==1 && bt.Contains(c.Id) && !bt.Allows(c.Id,DeviceAccess.Connect), "Once approval became permanent.");
             await once.AbortAsync();
@@ -145,7 +178,7 @@ internal static class ResidentAuthorizationVerification
             bt.Revoke(a.Id);
             Check(!bt.Contains(a.Id) && !new TrustStore(btPath).Contains(a.Id), "Revocation was not durable.");
             await host.DisposeAsync();
-            Console.WriteLine("PASS scoped device grants, durable resident preferences, certificate-bound single-use continuation, immediate permission reduction, explicit disconnect and one-time approval.");
+            Console.WriteLine("PASS scoped device grants, durable resident preferences, certificate-bound single-use continuation, immediate permission reduction, explicit disconnect, suspend/wake admission epochs and one-time approval.");
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
