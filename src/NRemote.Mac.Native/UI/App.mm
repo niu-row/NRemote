@@ -69,6 +69,7 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
 @property(nonatomic,strong) NSButton* revokeButton;
 @property(nonatomic,strong) NSButton* manageAccessButton;
 @property(nonatomic,strong) NSMenuItem* loginItem;
+@property(nonatomic,strong) NSStatusItem* statusItem;
 @property(nonatomic,strong) NSMenuItem* lowLatencyItem;
 @property(nonatomic,strong) NSButton* fingerprintButton;
 @property(nonatomic,strong) NSButton* cancelConnect;
@@ -149,6 +150,24 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
     [menu addItem:_lowLatencyItem];
     [menu addItem:NSMenuItem.separatorItem];
     auto quit=[[NSMenuItem alloc]initWithTitle:@"退出 NRemote" action:@selector(terminate:) keyEquivalent:@"q"];quit.target=NSApp;[menu addItem:quit];
+    // The template preserves the same connection mark on either menu-bar
+    // appearance. No new service or lifetime policy is introduced here.
+    NSImage* menuIcon=[NSImage imageNamed:@"NRemoteMenuTemplate"];
+    if(menuIcon){
+        [menuIcon setTemplate:YES];menuIcon.size=NSMakeSize(18,18);
+        _statusItem=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+        _statusItem.button.image=menuIcon;
+        _statusItem.button.toolTip=@"NRemote";
+        [_statusItem.button setAccessibilityLabel:@"NRemote"];
+        auto statusMenu=[[NSMenu alloc]initWithTitle:@"NRemote"];
+        auto reveal=[[NSMenuItem alloc]initWithTitle:@"打开 NRemote" action:@selector(showMain:) keyEquivalent:@""];
+        reveal.target=self;[statusMenu addItem:reveal];
+        auto disconnect=[[NSMenuItem alloc]initWithTitle:@"断开当前被控连接" action:@selector(disconnectHost:) keyEquivalent:@""];
+        disconnect.target=self;[statusMenu addItem:disconnect];
+        [statusMenu addItem:NSMenuItem.separatorItem];
+        auto exit=[[NSMenuItem alloc]initWithTitle:@"退出 NRemote" action:@selector(terminate:) keyEquivalent:@""];
+        exit.target=NSApp;[statusMenu addItem:exit];_statusItem.menu=statusMenu;
+    }
     _window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,1040,690)
         styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
@@ -162,11 +181,11 @@ NSView* collectionPage(NSString* title,NSString* subtitle,NSTableView* table,NSV
         [sidebar.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],[sidebar.widthAnchor constraintEqualToConstant:232],
         [work.leadingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],[work.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
         [work.topAnchor constraintEqualToAnchor:content.topAnchor],[work.bottomAnchor constraintEqualToAnchor:content.bottomAnchor]]];
-    auto brandIcon=painted(0x4161e8,12);[brandIcon.widthAnchor constraintEqualToConstant:42].active=YES;
+    auto brandIcon=[[NSImageView alloc]initWithFrame:NSZeroRect];
+    brandIcon.image=[NSImage imageNamed:@"NRemoteBrand"]?:NSApp.applicationIconImage;
+    brandIcon.imageScaling=NSImageScaleProportionallyUpOrDown;
+    [brandIcon.widthAnchor constraintEqualToConstant:42].active=YES;
     [brandIcon.heightAnchor constraintEqualToConstant:42].active=YES;
-    auto icon=symbol(@"rectangle.on.rectangle",NSColor.whiteColor,22);
-    icon.translatesAutoresizingMaskIntoConstraints=NO;[brandIcon addSubview:icon];
-    [NSLayoutConstraint activateConstraints:@[[icon.centerXAnchor constraintEqualToAnchor:brandIcon.centerXAnchor],[icon.centerYAnchor constraintEqualToAnchor:brandIcon.centerYAnchor]]];
     auto title=heading(@"NRemote",21);title.textColor=NSColor.whiteColor;
     auto subtitle=caption(@"局域网远程桌面");subtitle.textColor=rgb(0xaebbd0);
     auto brandText=column(@[title,subtitle]);brandText.spacing=3;
@@ -654,7 +673,9 @@ int32_t nr_mac_ui_run(NrMacUiCallback callback,uint32_t deferred_identity){
     @autoreleasepool {
         [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         mainController=[NRMain new];mainController.callback=callback;mainController.startupState=deferred_identity?1:3;NSApp.delegate=mainController;
-        [NSApp run];[NSWorkspace.sharedWorkspace.notificationCenter removeObserver:mainController];NSApp.delegate=nil;mainController=nil;return 0;
+        [NSApp run];
+        if(mainController.statusItem)[NSStatusBar.systemStatusBar removeStatusItem:mainController.statusItem];
+        [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:mainController];NSApp.delegate=nil;mainController=nil;return 0;
     }
 }
 void nr_mac_ui_startup(int32_t state,const char* message){

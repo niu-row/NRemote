@@ -6,10 +6,14 @@
     <UseWindowsForms>true</UseWindowsForms>
     <PlatformTarget>x64</PlatformTarget>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>../../assets/branding/NRemote.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
+    <Resource Include="../../assets/branding/NRemote.ico" Link="Assets/NRemote.ico" />
+    <Resource Include="../../assets/branding/NRemoteBrand.png" Link="Assets/NRemoteBrand.png" />
+    <EmbeddedResource Include="../../assets/branding/NRemoteTray.ico" LogicalName="NRemote.Tray.ico" />
     <ProjectReference Include="../NRemote.Windows/NRemote.Windows.csproj" />
     <None Include="../../artifacts/native/$(Configuration)/licenses/**/*" Link="licenses/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../artifacts/native/$(Configuration)/avcodec-62.dll" Link="avcodec-62.dll" CopyToOutputDirectory="PreserveNewest" />

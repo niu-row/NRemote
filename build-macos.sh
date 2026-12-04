@@ -37,6 +37,9 @@ bundle="$stage/NRemote.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/licenses"
 "$dotnet" publish src/NRemote.Mac.App/NRemote.Mac.App.csproj -c "$configuration" -r "$rid" --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false -p:DebugType=None -p:DebugSymbols=false -o "$bundle/Contents/MacOS" --nologo
 cp src/NRemote.Mac.App/Info.plist "$bundle/Contents/Info.plist"
+for name in NRemote.icns NRemoteBrand.png NRemoteMenuTemplate.png NRemoteMenuTemplate@2x.png; do
+    cp "assets/branding/$name" "$bundle/Contents/Resources/$name"
+done
 cp LICENSE "$bundle/Contents/Resources/licenses/NRemote-MIT.txt"
 deps="$root/artifacts/dependencies"
 for entry in 'libdatachannel:libdatachannel/LICENSE' 'libjuice:libdatachannel/deps/libjuice/LICENSE' 'libSRTP:libdatachannel/deps/libsrtp/LICENSE' 'usrsctp:libdatachannel/deps/usrsctp/LICENSE.md' 'plog:libdatachannel/deps/plog/LICENSE' 'nlohmann-json:libdatachannel/deps/json/LICENSE.MIT' 'MbedTLS:mbedtls/LICENSE' 'Opus:opus/COPYING'; do

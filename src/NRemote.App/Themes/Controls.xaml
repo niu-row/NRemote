@@ -12,6 +12,7 @@
     <SolidColorBrush x:Key="Sidebar" Color="#162238"/>
     <SolidColorBrush x:Key="SidebarText" Color="#AEBBD0"/>
     <Style TargetType="Window">
+        <Setter Property="Icon" Value="/Assets/NRemote.ico"/>
         <Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Foreground" Value="{StaticResource Foreground}"/>

@@ -6,6 +6,7 @@ namespace NRemote.App;
 internal sealed class ResidentTray : IDisposable
 {
     private readonly Forms.NotifyIcon _icon;
+    private readonly System.Drawing.Icon _trayImage;
     private readonly Forms.ContextMenuStrip _menu;
     private readonly Forms.ToolStripMenuItem _host, _disconnect, _startup;
     private readonly MainWindow _window;
@@ -27,7 +28,10 @@ internal sealed class ResidentTray : IDisposable
         _menu.Items.Add(_startup);
         _menu.Items.Add("退出 NRemote", null, (_, _) => Dispatch(window.ExitFromTray));
         _menu.Opening += (_, _) => Update(window.HostEnabled, window.HostConnected);
-        _icon = new Forms.NotifyIcon { Icon = System.Drawing.SystemIcons.Application, Text = "NRemote", ContextMenuStrip = _menu, Visible = true };
+        using var artwork = typeof(ResidentTray).Assembly.GetManifestResourceStream("NRemote.Tray.ico")
+            ?? throw new InvalidOperationException("NRemote tray artwork is missing.");
+        _trayImage = new System.Drawing.Icon(artwork, Forms.SystemInformation.SmallIconSize);
+        _icon = new Forms.NotifyIcon { Icon = _trayImage, Text = "NRemote", ContextMenuStrip = _menu, Visible = true };
         _icon.DoubleClick += (_, _) => Dispatch(window.Reveal);
     }
 
@@ -64,6 +68,7 @@ internal sealed class ResidentTray : IDisposable
     {
         _icon.Visible = false;
         _icon.Dispose();
+        _trayImage.Dispose();
         _menu.Dispose();
     }
 }

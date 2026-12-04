@@ -1,7 +1,7 @@
 <Window x:Class="NRemote.App.ConnectionWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="NRemote · 远程桌面配置" Width="1080" Height="740" MinWidth="870" MinHeight="620"
+    Icon="/Assets/NRemote.ico" Title="NRemote · 远程桌面配置" Width="1080" Height="740" MinWidth="870" MinHeight="620"
     WindowStartupLocation="CenterScreen" Loaded="OnLoaded" Closed="OnClosed" LocationChanged="OnLocationChanged" PreviewKeyDown="OnViewKeyDown">
     <Grid Margin="24" Background="{StaticResource Canvas}">
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
