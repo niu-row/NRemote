@@ -106,6 +106,59 @@ internal static class SecureHandshake
             Decision = new Decision { Accepted = accepted, Reason = accepted ? "" : "Connection declined." }
         }, ct).ConfigureAwait(false);
 
+    // Both peers show their verification code concurrently. Receive the
+    // peer's decision while waiting for local consent, so a denial cancels
+    // the other prompt and is acknowledged before closing the TLS stream.
+    // Otherwise closing with an unread decision can reset TCP on Windows
+    // and erase the explicit rejection that was just sent.
+    public static async Task<bool> ExchangeDecisionsAsync(SslStream ssl,
+        Func<CancellationToken,Task<bool>> approve,CancellationToken ct)
+    {
+        using var prompt=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var receive=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var remote=ReadDecisionAsync(ssl,receive.Token);
+        Task<bool>? local=null;
+        try
+        {
+            local=approve(prompt.Token).WaitAsync(prompt.Token);
+            if(await Task.WhenAny(local,remote).ConfigureAwait(false)==remote &&
+                !await remote.ConfigureAwait(false))
+            {
+                // Peer already refused. No local approval can override it.
+                await WriteRefusalAsync(ssl,ct).ConfigureAwait(false);
+                return false;
+            }
+            if(await local.ConfigureAwait(false))
+            {
+                await WriteDecisionAsync(ssl,true,ct).ConfigureAwait(false);
+                return await remote.ConfigureAwait(false);
+            }
+            await WriteRefusalAsync(ssl,ct).ConfigureAwait(false);
+            // The rejecting side never keeps the listener occupied by an
+            // unresponsive peer. New peers acknowledge refusal immediately.
+            try{await remote.WaitAsync(TimeSpan.FromSeconds(2),ct).ConfigureAwait(false);}
+            catch(Exception ex) when(ex is IOException or SocketException or AuthenticationException or
+                TimeoutException or ObjectDisposedException){}
+            return false;
+        }
+        finally
+        {
+            try{await prompt.CancelAsync().ConfigureAwait(false);}
+            finally
+            {
+                await receive.CancelAsync().ConfigureAwait(false);
+                if(local is not null)try{await local.ConfigureAwait(false);}catch{}
+                try{await remote.ConfigureAwait(false);}catch{}
+            }
+        }
+    }
+
+    private static async Task WriteRefusalAsync(SslStream ssl,CancellationToken ct)
+    {
+        try{await WriteDecisionAsync(ssl,false,ct).ConfigureAwait(false);}
+        catch(Exception ex) when(ex is IOException or SocketException or AuthenticationException or ObjectDisposedException){}
+    }
+
     public static async Task<bool> ReadDecisionAsync(SslStream ssl, CancellationToken ct)
     {
         var message = await FrameCodec.ReadAsync(ssl, ct).ConfigureAwait(false);

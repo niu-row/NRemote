@@ -259,10 +259,8 @@ public sealed class HostServer : IAsyncDisposable
                 var code = SecureHandshake.Code(id, _identity.Id, remote, local);
                 if (!resuming && !_trust.Allows(id, DeviceAccess.Connect)) StateChanged?.Invoke(new("AwaitingApproval", remote.Name, id));
                 peer = new(id, remote.Name, endpoint.Address.ToString(), code, _trust.Contains(id), resuming);
-                var accepted = await _approve(peer, ct)
-                    .WaitAsync(ct).ConfigureAwait(false);
-                await SecureHandshake.WriteDecisionAsync(ssl, accepted, ct).ConfigureAwait(false);
-                if (!accepted || !await SecureHandshake.ReadDecisionAsync(ssl, ct).ConfigureAwait(false)) return;
+                if(!await SecureHandshake.ExchangeDecisionsAsync(ssl,
+                    localToken=>_approve(peer,localToken),ct).ConfigureAwait(false))return;
                 var caps = _capabilities().Clone();
                 caps.DesktopStreaming &= _desktopFactory is not null;
                 caps.ClipboardText = caps.DesktopStreaming && _clipboard is not null;

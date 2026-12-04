@@ -56,10 +56,10 @@ public static class SessionClient
             var known = trust.Contains(id);
             if (!known && !remote.PairingAllowed) throw new AuthenticationException("Peer does not allow pairing.");
             var code = SecureHandshake.Code(identity.Id, id, local, remote);
-            var accepted = await approve(new(id, remote.Name, address.ToString(), code, known, resumeToken.Length != 0), token)
-                .WaitAsync(token).ConfigureAwait(false);
-            await SecureHandshake.WriteDecisionAsync(ssl, accepted, token).ConfigureAwait(false);
-            if (!accepted || !await SecureHandshake.ReadDecisionAsync(ssl, token).ConfigureAwait(false))
+            var accepted=await SecureHandshake.ExchangeDecisionsAsync(ssl,
+                localToken=>approve(new(id,remote.Name,address.ToString(),code,known,resumeToken.Length!=0),localToken),
+                token).ConfigureAwait(false);
+            if (!accepted)
                 throw new AuthenticationException("Connection declined.");
             var capabilities = await FrameCodec.ReadAsync(ssl, token).ConfigureAwait(false);
             if (capabilities.PayloadCase != Envelope.PayloadOneofCase.Capabilities)

@@ -48,6 +48,25 @@ internal static class ControlLifecycleVerification
                 }
             }
 
+            var promptEntered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var promptCancelled=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using(var host=new HostServer(b,new TrustStore(Path.Combine(root,"host")),
+                async (_,token)=>{await promptEntered.Task.WaitAsync(token);return false;},
+                ()=>throw new InvalidOperationException("Denied session exposed capabilities."),
+                new IPEndPoint(IPAddress.Loopback,0),IPAddress.IsLoopback))
+            {
+                host.Start();
+                await Reject<System.Security.Authentication.AuthenticationException>(()=>
+                    SessionClient.ConnectAsync(a,trust,IPAddress.Loopback,host.Endpoint.Port,b.Id,
+                        async (_,token)=>
+                        {
+                            promptEntered.TrySetResult();
+                            try{await Task.Delay(Timeout.InfiniteTimeSpan,token);return true;}
+                            finally{promptCancelled.TrySetResult();}
+                        },ct,IPAddress.IsLoopback));
+                await promptCancelled.Task.WaitAsync(ct);
+            }
+
             var first = await Pair();
             using (first.Peer)
             await using (first.Remote)
@@ -145,7 +164,7 @@ internal static class ControlLifecycleVerification
             stream.Position = 0;
             await FrameCodec.ReadAsync(stream, ct);
             Check(retained.ClipboardExchange.Utf8Text.Equals(payload), "Pooled frame changed retained plaintext.");
-            Console.WriteLine("PASS control transaction cancellation, local preflight, shared shutdown, file lifetime and pooled framing.");
+            Console.WriteLine("PASS mutual refusal cancels the peer prompt; control transaction cancellation, local preflight, shared shutdown, file lifetime and pooled framing.");
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
