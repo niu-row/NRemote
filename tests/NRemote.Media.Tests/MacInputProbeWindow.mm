@@ -4,6 +4,7 @@
 #include <cmath>
 #include <memory>
 #include "../../src/NRemote.Mac.Native/UI/VideoView.h"
+#include "../../src/NRemote.Mac.Native/Input/WheelInput.h"
 
 // Test-only AppKit window, never linked into NRemote.app. Observe only our
 // own fixed probe events, not global input or the contents of other windows.
@@ -336,6 +337,39 @@ extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_vsync(NrMa
 
 #ifdef NR_FULLSCREEN_PROBE
 #include <cstdio>
+static bool verifyWheelInput(){
+    nr::mac::WheelInput wheel;
+    // Synthesize events in memory, never post to the OS input queue.
+    auto send=[&](CGScrollEventUnit unit,int32_t amount,int64_t phase=0,int64_t momentum=0){
+        auto raw=CGEventCreateScrollWheelEvent2(nullptr,unit,1,amount,0,0);
+        if(!raw)return INT32_MIN;
+        CGEventSetIntegerValueField(raw,kCGScrollWheelEventScrollPhase,phase);
+        CGEventSetIntegerValueField(raw,kCGScrollWheelEventMomentumPhase,momentum);
+        NSEvent* event=[NSEvent eventWithCGEvent:raw];
+        CFRelease(raw);
+        return event?wheel.Consume(event):INT32_MIN;
+    };
+    if(send(kCGScrollEventUnitLine,1)!=120||send(kCGScrollEventUnitLine,-2)!=-240||
+        send(kCGScrollEventUnitLine,30)!=1200)return false;
+    if(send(kCGScrollEventUnitPixel,3,kCGScrollPhaseBegan)!=0||
+        send(kCGScrollEventUnitPixel,3,kCGScrollPhaseChanged)!=0||
+        send(kCGScrollEventUnitPixel,4,kCGScrollPhaseChanged)!=120)return false;
+    if(send(kCGScrollEventUnitPixel,5,kCGScrollPhaseChanged)!=0||
+        send(kCGScrollEventUnitPixel,80,kCGScrollPhaseEnded)!=0)return false;
+    for(int64_t phase:{kCGMomentumScrollPhaseBegin,kCGMomentumScrollPhaseContinue,kCGMomentumScrollPhaseEnd})
+        if(send(kCGScrollEventUnitPixel,80,0,phase)!=0)return false;
+    if(send(kCGScrollEventUnitPixel,-5,kCGScrollPhaseBegan)!=0||
+        send(kCGScrollEventUnitPixel,-5,kCGScrollPhaseChanged)!=-120)return false;
+    // Old partial input must not leak through a gesture change or release.
+    if(send(kCGScrollEventUnitPixel,6,kCGScrollPhaseChanged)!=0)return false;
+    wheel.Reset();
+    if(send(kCGScrollEventUnitPixel,4,kCGScrollPhaseChanged)!=0)return false;
+    if(send(kCGScrollEventUnitPixel,-6,kCGScrollPhaseChanged)!=0||
+        send(kCGScrollEventUnitPixel,-4,kCGScrollPhaseChanged)!=-120)return false;
+    return send(kCGScrollEventUnitPixel,8,kCGScrollPhaseBegan)==0&&
+        send(kCGScrollEventUnitPixel,20,kCGScrollPhaseCancelled)==0&&
+        send(kCGScrollEventUnitLine,1)==120;
+}
 static int moves=0,releases=0;
 static void viewer_event(int32_t kind,int32_t,int32_t,uint32_t,int32_t,const NrMacViewport*){
     if(kind==1)++moves;if(kind==5)++releases;
@@ -396,6 +430,8 @@ int main(int argc,char** argv){
         if(argc!=1&&!live)return 2;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        if(!verifyWheelInput()){fprintf(stderr,"Wheel input probe failed.\n");return 1;}
+        puts("PASS native wheel detents, precision accumulation, direction changes, gesture reset and momentum suppression.");
         // Hidden, never orders front, activates, captures a screen, or
         // posts an input event to the user's running remote application.
         auto v=nr_create_video_view("NRemote fullscreen layout verification",viewer_event);

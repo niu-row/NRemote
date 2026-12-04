@@ -2,6 +2,7 @@
 #include "UiCommon.h"
 #include "../Platform/Display.h"
 #include "../Input/KeyMap.h"
+#include "../Input/WheelInput.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,6 +35,7 @@ void nr::ui::SetLowLatencyPresentation(bool enabled){
 @end
 @implementation NRSurface {
     std::array<bool,128> _modifiers;
+    nr::mac::WheelInput _wheel;
     NSPoint _last;
     BOOL _dragging;
     BOOL _separatePointer,_remoteVisible,_remoteOnDisplay;
@@ -160,7 +162,7 @@ void nr::ui::SetLowLatencyPresentation(bool enabled){
     [self refreshPointer];
 }
 -(void)mouseEntered:(NSEvent*)e{[self refreshPointer];}
--(void)mouseExited:(NSEvent*)e{[self restoreLocalCursor];[self refreshPointer];}
+-(void)mouseExited:(NSEvent*)e{_wheel.Reset();[self restoreLocalCursor];[self refreshPointer];}
 -(void)cursorUpdate:(NSEvent*)e{if(_separatePointer)[self refreshPointer];else [super cursorUpdate:e];}
 -(void)emit:(int)kind event:(NSEvent*)e code:(uint32_t)code value:(int32_t)value{
     if(!_owner)return;
@@ -203,10 +205,18 @@ void nr::ui::SetLowLatencyPresentation(bool enabled){
 -(void)otherMouseUp:(NSEvent*)e{if(_owner&&_owner->input&&!_pan&&e.buttonNumber<5)[self emit:2 event:e code:uint32_t(e.buttonNumber+1) value:0];}
 -(void)otherMouseDragged:(NSEvent*)e{if(_owner&&_owner->input&&!_pan)[self emit:1 event:e code:0 value:0];}
 -(void)scrollWheel:(NSEvent*)e{
-    if(_owner&&_owner->input&&!_pan&&[self eventOverSurface:e]){
-        auto delta=int32_t(std::clamp(std::round(e.scrollingDeltaY*(e.hasPreciseScrollingDeltas?12:120)),-1200.0,1200.0));
-        if(delta)[self emit:3 event:e code:0 value:delta];
+    if(!_owner||!_owner->input||_pan||![self eventOverSurface:e]){
+        _wheel.Reset();return;
     }
+    // Do not accumulate partial detents in letterboxing or a raster that
+    // has not been presented, including while a media generation changes.
+    const auto p=[self pixel:e];
+    NrMacViewport raster{};
+    if(!_owner->presentation->Displayed(raster)||raster.width!=_owner->width||raster.height!=_owner->height||
+        p.x<raster.dest_left||p.x>=raster.dest_right||p.y<raster.dest_top||p.y>=raster.dest_bottom){
+        _wheel.Reset();return;
+    }
+    if(auto delta=_wheel.Consume(e))[self emit:3 event:e code:0 value:delta];
 }
 -(void)keyDown:(NSEvent*)e{if(_owner&&_owner->input&&!_pan)if(auto code=nr::ToScan(e.keyCode))_owner->callback(4,0,0,*code,1,nullptr);}
 -(void)keyUp:(NSEvent*)e{if(_owner&&_owner->input&&!_pan)if(auto code=nr::ToScan(e.keyCode))_owner->callback(4,0,0,*code,0,nullptr);}
@@ -236,7 +246,7 @@ void nr::ui::SetLowLatencyPresentation(bool enabled){
     _modifiers[e.keyCode]=down;
     _owner->callback(4,0,0,*code,down,nullptr);
 }
--(void)releaseInput{[self restoreLocalCursor];_pointerIndicator.hidden=YES;_modifiers.fill(false);_dragging=NO;if(_owner)_owner->callback(5,0,0,0,0,nullptr);}
+-(void)releaseInput{_wheel.Reset();[self restoreLocalCursor];_pointerIndicator.hidden=YES;_modifiers.fill(false);_dragging=NO;if(_owner)_owner->callback(5,0,0,0,0,nullptr);}
 -(BOOL)resignFirstResponder{[self releaseInput];return [super resignFirstResponder];}
 @end
 // A small local-only hit target. Dragging never sends remote input and a
