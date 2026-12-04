@@ -4,6 +4,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $deps = Join-Path $root 'artifacts/dependencies'
 $target = Join-Path $root "artifacts/native/$Configuration/licenses"
 [IO.Directory]::CreateDirectory($target) | Out-Null
+Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination (Join-Path $target "NRemote-MIT.txt") -Force
 $licenses = @{
     'libdatachannel.txt' = 'libdatachannel/LICENSE'
     'libjuice.txt' = 'libdatachannel/deps/libjuice/LICENSE'

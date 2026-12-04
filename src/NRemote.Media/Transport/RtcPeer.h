@@ -10,6 +10,7 @@
 #include <rtc/plihandler.hpp>
 #include "../Codec/VideoTypes.h"
 #include "../Audio/AudioStream.h"
+#include "../Timing/RtpTimeline.h"
 #include <rtc/rtppacketizer.hpp>
 #include <rtc/rtpdepacketizer.hpp>
 #include <atomic>
@@ -69,8 +70,8 @@ private:
     bool waiting_for_idr_ = true;
     bool remote_set_ = false;
     bool local_started_ = false;
-    uint32_t first_timestamp_ = 0;
-    bool have_timestamp_ = false;
+    RtpTimeline timeline_;
+    KeyframeFeedback keyframe_feedback_;
     std::atomic<bool> keyframe_requested_{true}, closed_{false}, failed_{false};
     std::atomic<uint64_t> frames_{0}, bytes_{0}, drops_{0};
 };

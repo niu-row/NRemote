@@ -142,6 +142,7 @@ void RtcPeer::AttachReceiver(const std::shared_ptr<rtc::Track>& track) {
             }
         });
         std::lock_guard lock(mutex_);
+        if(closed_)return;
         if(audio_track_&&audio_track_!=track){failed_=true;return;}
         audio_track_=track;return;
     }
@@ -158,6 +159,7 @@ void RtcPeer::AttachReceiver(const std::shared_ptr<rtc::Track>& track) {
     });
     track->onOpen([weak] { if(auto self=weak.lock())self->cv_.notify_all(); });
     std::lock_guard lock(mutex_);
+    if(closed_)return;
     if(track_ && track_!=track) { failed_.store(true); return; }
     track_=track;
 }
@@ -277,7 +279,7 @@ bool RtcPeer::Send(const EncodedAccessUnit& packet) {
 }
 
 void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
-    if(closed_ || sender_ || data.empty() || data.size()>MaxFrame) { ++drops_;return; }
+    if(closed_ || sender_ || info.payloadType!=Payload || data.empty() || data.size()>MaxFrame) { ++drops_;return; }
     EncodedAccessUnit packet;
     packet.received_at=std::chrono::steady_clock::now();
     packet.annex_b.resize(data.size());
@@ -287,15 +289,14 @@ void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
     {
         std::lock_guard lock(mutex_);
         if(closed_)return;
-        if(!have_timestamp_) {first_timestamp_=info.timestamp;have_timestamp_=true;}
-        packet.pts_100ns=static_cast<int64_t>(static_cast<uint32_t>(info.timestamp-first_timestamp_))*10000000/90000;
+        packet.pts_100ns=timeline_.To100ns(info.timestamp);
         if(frames_queue_.size()>=MaxQueueFrames || queued_bytes_+data.size()>MaxQueueBytes ||
             (!frames_queue_.empty()&&std::chrono::steady_clock::now()-frames_queue_.front().received_at>MaxQueueAge)) {
             drops_+=frames_queue_.size();frames_queue_.clear();queued_bytes_=0;waiting_for_idr_=true;
             request=true;
         }
         if(waiting_for_idr_ && (!packet.keyframe || !ParameterSets(codec_,packet.annex_b))) {
-            ++drops_;
+            ++drops_;request=true;
         } else {
             waiting_for_idr_=false;
             queued_bytes_+=data.size();
@@ -310,7 +311,13 @@ void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
 bool RtcPeer::Receive(EncodedAccessUnit& packet,std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
     cv_.wait_for(lock,timeout,[&]{return !frames_queue_.empty() || closed_ || failed_;});
-    if(frames_queue_.empty())return false;
+    if(closed_||failed_)return false;
+    if(frames_queue_.empty()){
+        bool recover=waiting_for_idr_;
+        lock.unlock();
+        if(recover)RequestKeyframe();
+        return false;
+    }
     if(std::chrono::steady_clock::now()-frames_queue_.front().received_at>MaxQueueAge){
         // Never jump across compressed reference frames. Discard the stale
         // dependency chain and wait for a fresh random-access unit.
@@ -323,10 +330,14 @@ bool RtcPeer::Receive(EncodedAccessUnit& packet,std::chrono::milliseconds timeou
 }
 
 void RtcPeer::RequestKeyframe() {
+    if(sender_||closed_||failed_)return;
     auto track=Track();
-    if(track && track->isOpen()) {
-        try { track->requestKeyframe(); } catch (...) { }
+    if(!track||!track->isOpen())return;
+    {
+        std::lock_guard lock(mutex_);
+        if(closed_||!keyframe_feedback_.Admit(KeyframeFeedback::Clock::now()))return;
     }
+    try { track->requestKeyframe(); } catch (...) { }
 }
 
 void RtcPeer::ResetReceive() {
@@ -339,14 +350,18 @@ void RtcPeer::ResetReceive() {
 
 void RtcPeer::Close() noexcept {
     if(closed_.exchange(true))return;
+    std::shared_ptr<rtc::Track> video,audio;
+    {
+        std::lock_guard lock(mutex_);
+        video=std::move(track_);audio=std::move(audio_track_);
+        frames_queue_.clear();queued_bytes_=0;audio_queue_.clear();
+    }
     cv_.notify_all();
-    try {
-        if(auto track=Track()) {track->resetCallbacks();track->close();}
-        std::shared_ptr<rtc::Track> audio;
-        {std::lock_guard lock(mutex_);audio=audio_track_;audio_queue_.clear();}
-        if(audio){audio->resetCallbacks();audio->close();}
-        if(pc_){pc_->resetCallbacks();pc_->close();}
-    }catch(...){}
+    // A failure in one track must not prevent the other track or transport
+    // from being closed.
+    if(video)try{video->resetCallbacks();video->close();}catch(...){}
+    if(audio)try{audio->resetCallbacks();audio->close();}catch(...){}
+    if(pc_)try{pc_->resetCallbacks();pc_->close();}catch(...){}
 }
 RtcPeer::~RtcPeer(){Close();}
 }

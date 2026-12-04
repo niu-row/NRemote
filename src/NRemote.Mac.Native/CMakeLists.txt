@@ -2,7 +2,9 @@ add_library(NRemote.Mac.Platform SHARED
   Platform/Platform.mm
   Platform/DisplayModeLease.mm
   Input/InputLease.mm
-  UI/App.mm)
+  Platform/Clipboard.mm
+  UI/App.mm
+  UI/VideoWindow.mm)
 target_compile_features(NRemote.Mac.Platform PRIVATE cxx_std_20)
 target_compile_options(NRemote.Mac.Platform PRIVATE -fobjc-arc -Wall -Wextra)
 target_link_libraries(NRemote.Mac.Platform PRIVATE

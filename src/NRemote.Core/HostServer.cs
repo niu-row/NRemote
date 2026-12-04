@@ -34,6 +34,7 @@ public sealed class HostServer : IAsyncDisposable
     private readonly List<Task> _connections = [];
     private int _started;
     private int _disposed;
+    private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public event Action<HostConnectionState>? StateChanged;
 
@@ -48,7 +49,7 @@ public sealed class HostServer : IAsyncDisposable
     }
 
     public IPEndPoint Endpoint => (IPEndPoint)_listener.LocalEndpoint;
-    public bool IsRunning => Volatile.Read(ref _started) == 1 && !_stop.IsCancellationRequested;
+    public bool IsRunning => Volatile.Read(ref _started) == 1 && Volatile.Read(ref _disposed) == 0 && _acceptLoop is { IsCompleted: false };
 
     public void Start()
     {
@@ -90,7 +91,11 @@ public sealed class HostServer : IAsyncDisposable
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (ObjectDisposedException) when (ct.IsCancellationRequested) { }
         catch (SocketException) when (ct.IsCancellationRequested) { }
-        catch (SocketException) { StateChanged?.Invoke(new("ListenerFailed")); }
+        catch (SocketException)
+        {
+            _listener.Stop();
+            StateChanged?.Invoke(new("ListenerFailed"));
+        }
     }
 
     public void DisconnectPeer(string id)
@@ -432,15 +437,31 @@ public sealed class HostServer : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _trust.AccessReduced -= DisconnectPeer;
-        await _stop.CancelAsync().ConfigureAwait(false);
-        _listener.Stop();
-        if (_acceptLoop is not null) await _acceptLoop.ConfigureAwait(false);
-        await Task.WhenAll(_connections).ConfigureAwait(false);
-        _stop.Dispose();
-        StateChanged?.Invoke(new("Stopped"));
+        if (Interlocked.CompareExchange(ref _disposed, 1, 0) == 0) _ = DisposeOwnedAsync();
+        return new(_ended.Task);
+    }
+
+    private async Task DisposeOwnedAsync()
+    {
+        try
+        {
+            try
+            {
+                _trust.AccessReduced -= DisconnectPeer;
+                try { await _stop.CancelAsync().ConfigureAwait(false); }
+                finally
+                {
+                    _listener.Stop();
+                    try { if (_acceptLoop is not null) await _acceptLoop.ConfigureAwait(false); }
+                    finally { await Task.WhenAll(_connections).ConfigureAwait(false); }
+                }
+            }
+            finally { _stop.Dispose(); }
+            StateChanged?.Invoke(new("Stopped"));
+            _ended.TrySetResult();
+        }
+        catch (Exception ex) { _ended.TrySetException(ex); }
     }
 }

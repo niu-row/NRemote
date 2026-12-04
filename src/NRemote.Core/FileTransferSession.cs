@@ -17,6 +17,7 @@ internal sealed class FileTransferLifetime(CancellationToken parent)
     private CancellationTokenSource? _current;
     private TaskCompletionSource? _done;
     private bool _closed;
+    private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public (CancellationTokenSource Token, TaskCompletionSource Done)? TryBegin(CancellationToken ct)
     {
@@ -45,18 +46,32 @@ internal sealed class FileTransferLifetime(CancellationToken parent)
         lock (_gate) _current?.Cancel();
     }
 
-    public async Task CloseAsync()
+    public Task CloseAsync()
     {
         Task? pending;
         lock (_gate)
         {
-            if (_closed) return;
+            if (_closed) return _ended.Task;
             _closed = true;
             pending = _done?.Task;
         }
-        await _stop.CancelAsync().ConfigureAwait(false);
-        if (pending is not null) await pending.ConfigureAwait(false);
-        _stop.Dispose();
+        _ = CloseOwnedAsync(pending);
+        return _ended.Task;
+    }
+
+    private async Task CloseOwnedAsync(Task? pending)
+    {
+        try
+        {
+            try { await _stop.CancelAsync().ConfigureAwait(false); }
+            finally
+            {
+                try { if (pending is not null) await pending.ConfigureAwait(false); }
+                finally { _stop.Dispose(); }
+            }
+            _ended.TrySetResult();
+        }
+        catch (Exception ex) { _ended.TrySetException(ex); }
     }
 }
 

@@ -23,3 +23,8 @@ if(WIN32)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:datachannel> $<TARGET_FILE_DIR:NRemote.AudioProbe>)
 endif()
 set_target_properties(NRemote.AudioProbe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/artifacts/tests")
+
+# Portable timing primitives: no capture, codec or network access.
+add_executable(NRemote.TransportTimingProbe EXCLUDE_FROM_ALL tests/NRemote.Media.Native.Tests/TransportTimingProbe.cpp)
+target_compile_features(NRemote.TransportTimingProbe PRIVATE cxx_std_20)
+set_target_properties(NRemote.TransportTimingProbe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/artifacts/tests")

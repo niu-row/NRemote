@@ -40,8 +40,7 @@ internal sealed class RemoteViewer : IDisposable
     private ViewScaleMode _mode;
     private double _zoom=1;
     private PixelPoint _pan;
-    private PixelSize _size;
-    private bool _dirty=true,_inputReady,_overflow;
+    private bool _dirty=true,_inputReady,_overflow,_followPending;
     private DisplayIntent? _lastAttempt;
     private long _lastLayout=Stopwatch.GetTimestamp(),_lastFollow,_lastStats;
     private ulong _previousFrames,_previousBytes;
@@ -67,7 +66,7 @@ internal sealed class RemoteViewer : IDisposable
             {
                 if(kind==5)_events.RemoveAll(e=>e.Kind is >=1 and <=5);
                 var item=new UiEvent(kind,x,y,code,value,raster==0?default:Marshal.PtrToStructure<MediaViewport>(raster));
-                if(kind==1&&_events.Count>0&&_events[^1].Kind==1)_events[^1]=item;
+                if((kind is 1 or 7)&&_events.Count>0&&_events[^1].Kind==kind)_events[^1]=item;
                 else if(_events.Count<256)_events.Add(item);
                 else{_events.Clear();_events.Add(new(5,0,0,0,0));_overflow=true;}
                 if(_wake.CurrentCount==0)_wake.Release();
@@ -160,10 +159,11 @@ internal sealed class RemoteViewer : IDisposable
                 }
                 stats=(_media??throw new IOException("Media receiver unavailable.")).Stats();
                 UpdateViewport();
-                if(!_manualScale&&_offer.DynamicFollow&&stats.Open&&stats.Processed>0&&
+                if(_followPending&&!_manualScale&&_offer.DynamicFollow&&stats.Open&&stats.Processed>0&&
                     Stopwatch.GetElapsedTime(_lastLayout)>TimeSpan.FromMilliseconds(850)&&
                     (_lastFollow==0||Stopwatch.GetElapsedTime(_lastFollow)>TimeSpan.FromSeconds(2.5)))
                 {
+                    _followPending=false;
                     await FollowAsync(ct);
                     stats=(_media??throw new IOException("Media receiver unavailable.")).Stats();
                 }
@@ -201,11 +201,10 @@ internal sealed class RemoteViewer : IDisposable
     }
     private void UpdateViewport()
     {
-        if(_media is null||_offer is not {Accepted:true})return;
+        if(!_dirty||_media is null||_offer is not {Accepted:true})return;
         var size=MacUi.VideoSize(_view);
         if(!size.Valid)return;
-        if(!_dirty&&size==_size)return;
-        _dirty=false;_size=size;
+        _dirty=false;
         var frame=new PixelSize((int)_offer.Width,(int)_offer.Height);
         var transform=new ViewportTransform(frame,frame,size,_offer.Display.X,_offer.Display.Y,_mode,_zoom,_pan);
         _media.SetViewport(MediaViewport.Create(transform,frame,size));
@@ -236,7 +235,7 @@ internal sealed class RemoteViewer : IDisposable
                 if(_clipboardReady)await TransferClipboardAsync(e.Value!=0,ct);
                 continue;
             }
-            if(e.Kind==7){_dirty=true;_lastLayout=Stopwatch.GetTimestamp();continue;}
+            if(e.Kind==7){_dirty=true;_followPending=true;_lastLayout=Stopwatch.GetTimestamp();continue;}
             if(e.Kind==8&&e.Value is >=0 and <=4){_mode=(ViewScaleMode)e.Value;_pan=default;_dirty=true;continue;}
             if(e.Kind==9){_zoom=Math.Clamp(e.Value/100.0,.25,4);_pan=default;_dirty=true;continue;}
             if(e.Kind==10){_pan=new(_pan.X+e.X,_pan.Y+e.Y);_dirty=true;continue;}
@@ -308,7 +307,7 @@ internal sealed class RemoteViewer : IDisposable
                 intent=BuildIntent();
             }
         }
-        catch(Exception ex){_notice=" · 显示配置暂不可用："+ex.Message;return;}
+        catch(Exception ex){_notice=" · 显示配置暂不可用："+ex.Message;_followPending=!manual;return;}
         if(!manual&&intent.Equals(_lastAttempt))return;
         if(!manual)_lastAttempt=intent;
         if(_offer!.Width==intent.Mode.Width&&_offer.Height==intent.Mode.Height&&
@@ -330,13 +329,13 @@ internal sealed class RemoteViewer : IDisposable
             _media?.Dispose();_media=null;
             return Task.FromResult(CreateAnswer(offer,local,remote,token));
         },ct,systemScale:manual);
-        if(!resized.Accepted){_notice=" · 显示调整被拒绝："+resized.Reason;return;}
+        if(!resized.Accepted){_notice=" · 显示调整被拒绝："+resized.Reason;_dirty=true;_followPending=true;return;}
         if(manual)
         {
             if(resized.Display.ScaleUsesModes)_manualScale=true;
             else{_manualDpi=scale!.DpiPercent;_lastAttempt=null;}
         }
-        _offer=resized;_cursorShape=0;_lastCursor=0;_lastInputAckMs=0;MacUi.VideoCursor(_view,null,_offer.SeparateCursor);_dirty=true;_pan=default;_previousFrames=_previousBytes=0;_lastStats=Stopwatch.GetTimestamp();
+        _offer=resized;_cursorShape=0;_lastCursor=0;_lastInputAckMs=0;MacUi.VideoCursor(_view,null,_offer.SeparateCursor);_dirty=true;_followPending=true;_lastLayout=Stopwatch.GetTimestamp();_pan=default;_previousFrames=_previousBytes=0;_lastStats=Stopwatch.GetTimestamp();
         _notice=resized.DynamicFollow?(_manualScale?" · 自动显示跟随已暂停":_manualDpi is not null?" · 手动系统比例，分辨率仍跟随":""):"";
         MacUi.VideoScale(_view,_offer,false);
         lock(_eventGate)_events.Clear();

@@ -22,9 +22,10 @@ bash scripts/prepare-dependencies.sh
 "$cmake" -S . -B artifacts/native-build-macos -DCMAKE_BUILD_TYPE="$configuration" -DCMAKE_OSX_ARCHITECTURES="$arch" -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
 "$cmake" --build artifacts/native-build-macos --target NRemote.Mac.Media --parallel 8
 if "$test_native"; then
-    "$cmake" --build artifacts/native-build-macos --target NRemote.Mac.CodecProbe NRemote.Mac.FullscreenProbe --parallel 8
+    "$cmake" --build artifacts/native-build-macos --target NRemote.Mac.CodecProbe NRemote.Mac.FullscreenProbe NRemote.TransportTimingProbe --parallel 8
     artifacts/tests/NRemote.Mac.CodecProbe
     artifacts/tests/NRemote.Mac.FullscreenProbe
+    artifacts/tests/NRemote.TransportTimingProbe
     "$dotnet" run --project tests/NRemote.Portable.Tests -c "$configuration"
     "$dotnet" run --project tests/NRemote.Mac.Tests -c "$configuration"
 fi
@@ -35,6 +36,7 @@ bundle="$stage/NRemote.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/licenses"
 "$dotnet" publish src/NRemote.Mac.App/NRemote.Mac.App.csproj -c "$configuration" -r "$rid" --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false -p:DebugType=None -p:DebugSymbols=false -o "$bundle/Contents/MacOS" --nologo
 cp src/NRemote.Mac.App/Info.plist "$bundle/Contents/Info.plist"
+cp LICENSE "$bundle/Contents/Resources/licenses/NRemote-MIT.txt"
 deps="$root/artifacts/dependencies"
 for entry in 'libdatachannel:libdatachannel/LICENSE' 'libjuice:libdatachannel/deps/libjuice/LICENSE' 'libSRTP:libdatachannel/deps/libsrtp/LICENSE' 'usrsctp:libdatachannel/deps/usrsctp/LICENSE.md' 'plog:libdatachannel/deps/plog/LICENSE' 'nlohmann-json:libdatachannel/deps/json/LICENSE.MIT' 'MbedTLS:mbedtls/LICENSE' 'Opus:opus/COPYING'; do
     name="${entry%%:*}"; path="${entry#*:}"

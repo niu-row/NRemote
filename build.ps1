@@ -22,6 +22,12 @@ try {
     dotnet build NRemote.slnx -c $Configuration --nologo
     if ($LASTEXITCODE -ne 0) { throw 'Managed build failed.' }
     if ($Test) {
+        & $cmakePath --build --preset $Configuration.ToLowerInvariant() --target NRemote.TransportTimingProbe --parallel 8
+        if ($LASTEXITCODE -ne 0) { throw 'Timing probe build failed.' }
+        & (Join-Path $root "artifacts/tests/$Configuration/NRemote.TransportTimingProbe.exe")
+        if ($LASTEXITCODE -ne 0) { throw 'Transport timing verification failed.' }
+        dotnet run --project tests/NRemote.Portable.Tests/NRemote.Portable.Tests.csproj -c $Configuration --no-build
+        if ($LASTEXITCODE -ne 0) { throw 'Portable verification failed.' }
         dotnet run --project tests/NRemote.Tests/NRemote.Tests.csproj -c $Configuration --no-build
         if ($LASTEXITCODE -ne 0) { throw 'Verification failed.' }
     }

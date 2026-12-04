@@ -24,7 +24,7 @@ public partial class RemoteDesktopWindow : Window
     private readonly VideoHost _video = new();
     private readonly CancellationTokenSource _lifetime = new();
     private readonly DispatcherTimer _statsTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
-    private readonly DispatcherTimer _inputTimer = new() { Interval = TimeSpan.FromMilliseconds(16) };
+    private bool _inputScheduled;
     private readonly DispatcherTimer _followTimer = new() { Interval = TimeSpan.FromMilliseconds(850) };
     private readonly DispatcherTimer _chromeTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private readonly Popup _chrome = new() { Placement = PlacementMode.Relative, StaysOpen = true };
@@ -78,7 +78,6 @@ public partial class RemoteDesktopWindow : Window
         _video.Key += OnKey;
         _video.InputReleased += ReleaseInput;
         _statsTimer.Tick += (_, _) => UpdateStats();
-        _inputTimer.Tick += (_, _) => PumpInput();
         _followTimer.Tick += (_, _) =>
         {
             _followTimer.Stop();
@@ -143,7 +142,6 @@ public partial class RemoteDesktopWindow : Window
             UpdateView();
             _statTime = Stopwatch.GetTimestamp();
             _statsTimer.Start();
-            _inputTimer.Start();
             StatusText.Text = "正在建立 DTLS-SRTP 直连媒体通道...";
             ScheduleFollow();
         }
@@ -311,6 +309,7 @@ public partial class RemoteDesktopWindow : Window
             {
                 ControlMode.IsEnabled = _offer?.InputGranted == true;
                 UpdateView();
+                ScheduleInput();
                 if (_followPending) ScheduleFollow();
             }
         }
@@ -393,6 +392,7 @@ public partial class RemoteDesktopWindow : Window
 
     private void Queue(InputEvent input)
     {
+        if (!CanControl) return;
         if (input.Kind == InputKind.InputMove && _pending.Count > 0 && _pending[^1].Kind == InputKind.InputMove)
             _pending[^1] = input;
         else if (_pending.Count < 256) _pending.Add(input);
@@ -403,6 +403,18 @@ public partial class RemoteDesktopWindow : Window
             ControlMode.IsChecked = false;
             StatusText.Text = "输入队列过载，已停止键鼠控制。";
         }
+        ScheduleInput();
+    }
+
+    private void ScheduleInput()
+    {
+        if (_inputScheduled || _closing || _switching || !_inputReady || _pending.Count == 0) return;
+        _inputScheduled = true;
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            _inputScheduled = false;
+            PumpInput();
+        }));
     }
 
     private void ReleaseInput()
@@ -411,6 +423,7 @@ public partial class RemoteDesktopWindow : Window
         if (!_inputReady || _offer?.InputGranted != true) return;
         _pending.Clear();
         _pending.Add(new InputEvent { Kind = InputKind.InputReleaseAll });
+        ScheduleInput();
     }
 
     private void InputModeChanged(object sender, RoutedEventArgs e)
@@ -439,7 +452,9 @@ public partial class RemoteDesktopWindow : Window
             _inputReady = false; _pending.Clear(); ControlMode.IsEnabled = false; ControlMode.IsChecked = false;
             _mediaFailed = true;
             if (!_closing) StatusText.Text = "远程输入已停止：" + ex.Message;
+            AbortLostMedia();
         }
+        finally { ScheduleInput(); }
     }
 
     private void UpdateStats()
@@ -481,6 +496,7 @@ public partial class RemoteDesktopWindow : Window
         {
             _mediaFailed = true; _inputReady = false; ControlMode.IsEnabled = false; ClipboardActions.IsEnabled = false; SystemScaleMenu.IsEnabled=false;
             StatusText.Text = "媒体状态读取失败：" + ex.Message;
+            AbortLostMedia();
         }
     }
 
@@ -641,7 +657,7 @@ public partial class RemoteDesktopWindow : Window
     public Task StopAsync() => _stopTask ??= StopCoreAsync();
     private async Task StopCoreAsync()
     {
-        _closing = true; _chromeTimer.Stop(); _chrome.IsOpen = false; _statsTimer.Stop(); _inputTimer.Stop(); _followTimer.Stop();
+        _closing = true; _chromeTimer.Stop(); _chrome.IsOpen = false; _statsTimer.Stop(); _followTimer.Stop();
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= LocalDisplaySettingsChanged;
         await _lifetime.CancelAsync();
         if (_startTask is not null) await _startTask;
