@@ -33,11 +33,19 @@ public:
         if(stopped||!image)return;
         if(CVPixelBufferGetWidth(image)!=width||CVPixelBufferGetHeight(image)!=height){error=-31;return;}
         if(CVPixelBufferGetPixelFormatType(image)!=nr::mac::CaptureFormat(codec)||(nr::IsHdr(codec)&&!nr::mac::HdrImage(image))){error=-33;return;}
-        std::lock_guard lock(mutex);
-        if(frame)CVPixelBufferRelease(frame);
-        frame=CVPixelBufferRetain(image);
+        {
+            std::lock_guard lock(mutex);
+            if(frame)CVPixelBufferRelease(frame);
+            frame=CVPixelBufferRetain(image);++revision;
+        }
+        ready.notify_one();
     }
-    CVPixelBufferRef Latest(){std::lock_guard lock(mutex);return frame?CVPixelBufferRetain(frame):nullptr;}
+    CVPixelBufferRef Latest(uint64_t& version,uint64_t known,bool repeat,bool wait){
+        std::unique_lock lock(mutex);
+        if(wait&&!repeat)ready.wait_for(lock,4ms,[&]{return revision!=known||stopped||error;});
+        version=revision;
+        return frame&&(repeat||revision!=known)?CVPixelBufferRetain(frame):nullptr;
+    }
     uint32_t width=0,height=0;
     nr::VideoCodec codec=nr::VideoCodec::H264Main;
     std::atomic<bool> stopped{false};
@@ -45,7 +53,9 @@ public:
     std::shared_ptr<nr::AudioFifo> audio;
 private:
     std::mutex mutex;
+    std::condition_variable ready;
     CVPixelBufferRef frame=nullptr;
+    uint64_t revision=0;
 };
 }
 @interface NRCaptureOutput : NSObject<SCStreamOutput,SCStreamDelegate> {
@@ -167,7 +177,7 @@ public:
             }
         }
     }
-    CVPixelBufferRef Latest(){return output_->slot->Latest();}
+    CVPixelBufferRef Latest(uint64_t& version,uint64_t known,bool repeat,bool wait){return output_->slot->Latest(version,known,repeat,wait);}
     int32_t Error(){return output_->slot->error.load();}
     int32_t AudioError(){return output_->slot->audio_error.load();}
     bool Current(){return (nr_mac_permissions()&1)&&nr_same_display(display_);}
@@ -260,13 +270,15 @@ public:
             CGRect extent=image.extent;
             if(extent.size.width<settings.width||extent.size.height<settings.height)return false;
             CGRect crop=CGRectMake(extent.origin.x+sl,CGRectGetMaxY(extent)-sb,sr-sl,sb-st);
-            image=[image imageByCroppingToRect:crop];
-            image=[image imageByApplyingTransform:CGAffineTransformMakeTranslation(-crop.origin.x,-crop.origin.y)];
-            image=[image imageByApplyingTransform:CGAffineTransformMakeScale(double(dr-dl)/(sr-sl),double(db-dt)/(sb-st))];
-            image=[image imageByApplyingTransform:CGAffineTransformMakeTranslation(dl,h-db)];
+            if(!CGRectEqualToRect(extent,crop))image=[image imageByCroppingToRect:crop];
+            const double sx=double(dr-dl)/(sr-sl),sy=double(db-dt)/(sb-st);
+            const auto transform=CGAffineTransformMake(sx,0,0,sy,dl-crop.origin.x*sx,h-db-crop.origin.y*sy);
+            if(!CGAffineTransformIsIdentity(transform))image=[image imageByApplyingTransform:transform];
             CGRect bounds=CGRectMake(0,0,w,h);
-            CIImage* black=[[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:1]] imageByCroppingToRect:bounds];
-            image=[[image imageByCompositingOverImage:black] imageByCroppingToRect:bounds];
+            if(dl||dt||dr!=int(w)||db!=int(h)){
+                CIImage* black=[[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:1]] imageByCroppingToRect:bounds];
+                image=[[image imageByCompositingOverImage:black] imageByCroppingToRect:bounds];
+            }
             id<MTLCommandBuffer> command=[queue_ commandBuffer];
             if(!command)return false;
             [context_ render:image toMTLTexture:drawable.texture commandBuffer:command bounds:bounds colorSpace:color_];
@@ -355,7 +367,7 @@ void host_worker(NrMacMedia& media){
             auto start=std::chrono::steady_clock::now(),lastCheck=start,lastOpen=start;
             nr::FramePacer pacer(media.settings.fps,start);
             nr::EncodeTiming encode_timing;
-            bool idr=true;
+            bool idr=true;uint64_t lastRevision=0;
             while(media.Running()){
                 @autoreleasepool {
                     auto now=std::chrono::steady_clock::now();
@@ -371,15 +383,21 @@ void host_worker(NrMacMedia& media){
                         media.counters->timing.Observe(nr::MediaStage::Send,sent);
                     }
                     now=std::chrono::steady_clock::now();
-                    if(pacer.Take(now)){
-                        idr=idr||media.peer->TakeKeyframeRequest();
+                    if(pacer.Ready(now)){
+                        idr|=media.peer->TakeKeyframeRequest();
                         const auto source_start=nr::MediaClock::now();
-                        if(auto frame=media.capture->Latest()){
-                            media.counters->timing.Observe(nr::MediaStage::Capture,source_start);
+                        uint64_t version=0;
+                        const bool repeat=idr||pacer.RepeatDue(now);
+                        if(auto frame=media.capture->Latest(version,lastRevision,repeat,media.encoder->Idle())){
+                            now=nr::MediaClock::now();
                             int64_t pts=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count()/100;
-                            if(media.encoder->Submit(frame,pts,idr)){idr=false;encode_timing.Accepted(pts,source_start);}
+                            if(media.encoder->Submit(frame,pts,idr)){
+                                pacer.Submitted(now);lastRevision=version;idr=false;
+                                media.counters->timing.Observe(nr::MediaStage::Capture,source_start,now);
+                                encode_timing.Accepted(pts,source_start);
+                            }
                             CVPixelBufferRelease(frame);
-                        }
+                        }else if(nr::MediaClock::now()-source_start>=1ms)continue;
                     }
                     std::this_thread::sleep_for(1ms);
                 }
@@ -455,8 +473,8 @@ int32_t nr_mac_media_host(uint32_t display,const char* local,const char* remote,
             auto until=std::chrono::steady_clock::now()+3s;
             for(;;){
                 if(media->capture->Error()||std::chrono::steady_clock::now()>until)return -5;
-                if(auto frame=media->capture->Latest()){CVPixelBufferRelease(frame);break;}
-                std::this_thread::sleep_for(10ms);
+                uint64_t version=0;
+                if(auto frame=media->capture->Latest(version,0,false,true)){CVPixelBufferRelease(frame);break;}
             }
             if(media->audio)media->audio_worker=std::thread(audio_host_worker,std::ref(*media),std::make_unique<nr::AudioSender>());
             media->worker=std::thread(host_worker,std::ref(*media));*result=media.release();return 0;

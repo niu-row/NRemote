@@ -25,6 +25,7 @@ public:
     Encoder& operator=(const Encoder&)=delete;
     bool Submit(CVPixelBufferRef frame,int64_t pts,bool force);
     bool Poll(EncodedAccessUnit& packet);
+    bool Idle();
     int Error()const noexcept{return error_.load();}
 private:
     static void Callback(void*,void*,OSStatus,VTEncodeInfoFlags,CMSampleBufferRef);

@@ -284,7 +284,8 @@ void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
     packet.received_at=std::chrono::steady_clock::now();
     packet.annex_b.resize(data.size());
     std::memcpy(packet.annex_b.data(),data.data(),data.size());
-    packet.keyframe=RandomAccess(codec_,packet.annex_b);
+    const auto coded=InspectAccessUnit(codec_,packet.annex_b);
+    packet.keyframe=coded.keyframe;
     bool request=false;
     {
         std::lock_guard lock(mutex_);
@@ -295,7 +296,7 @@ void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
             drops_+=frames_queue_.size();frames_queue_.clear();queued_bytes_=0;waiting_for_idr_=true;
             request=true;
         }
-        if(waiting_for_idr_ && (!packet.keyframe || !ParameterSets(codec_,packet.annex_b))) {
+        if(waiting_for_idr_ && (!packet.keyframe || !coded.parameter_sets)) {
             ++drops_;request=true;
         } else {
             waiting_for_idr_=false;

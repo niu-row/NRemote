@@ -2,6 +2,7 @@
 #include "VideoTypes.h"
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 
 namespace nr {
 inline constexpr bool ValidCodec(VideoCodec codec) noexcept {
@@ -14,6 +15,9 @@ template<class Visitor>
 inline void VisitNals(const std::vector<uint8_t>& data,Visitor&& visitor) {
     size_t begin=0;bool started=false;
     for(size_t i=0;i+2<data.size();){
+        auto zero=static_cast<const uint8_t*>(std::memchr(data.data()+i,0,data.size()-i-2));
+        if(!zero)break;
+        i=static_cast<size_t>(zero-data.data());
         size_t prefix=0;
         if(!data[i]&&!data[i+1]){
             if(data[i+2]==1)prefix=3;
@@ -32,22 +36,33 @@ inline int NalType(VideoCodec codec,const uint8_t* p,size_t n) noexcept {
     if(n<2||(p[0]&1)||(p[1]&0xf8)||!(p[1]&7))return -1;
     return (p[0]>>1)&63;
 }
-inline bool HasNal(VideoCodec codec,const std::vector<uint8_t>& data,int type) {
-    bool found=false;
-    VisitNals(data,[&](const uint8_t* p,size_t n){if(NalType(codec,p,n)==type)found=true;});
-    return found;
+struct AccessUnitInfo {
+    bool keyframe=false,parameter_sets=false,picture=false;
+};
+inline AccessUnitInfo InspectAccessUnit(VideoCodec codec,const std::vector<uint8_t>& data) {
+    AccessUnitInfo result{};
+    const bool hevc=IsHevc(codec);
+    unsigned sets=0;
+    VisitNals(data,[&](const uint8_t* p,size_t n){
+        const int type=NalType(codec,p,n);
+        if(hevc){
+            if(type>=32&&type<=34)sets|=1u<<(type-32);
+            result.keyframe|=type>=16&&type<=21;
+            result.picture|=type>=0&&type<=31;
+        }else{
+            if(type==7||type==8)sets|=1u<<(type-7);
+            result.keyframe|=type==5;
+            result.picture|=type>=1&&type<=5;
+        }
+    });
+    result.parameter_sets=sets==(hevc?7u:3u);
+    return result;
 }
 inline bool RandomAccess(VideoCodec codec,const std::vector<uint8_t>& data) {
-    bool found=false;
-    VisitNals(data,[&](const uint8_t* p,size_t n){
-        int type=NalType(codec,p,n);
-        found|=codec==VideoCodec::H264Main?type==5:type>=16&&type<=21;
-    });
-    return found;
+    return InspectAccessUnit(codec,data).keyframe;
 }
 inline bool ParameterSets(VideoCodec codec,const std::vector<uint8_t>& data) {
-    if(codec==VideoCodec::H264Main)return HasNal(codec,data,7)&&HasNal(codec,data,8);
-    return HasNal(codec,data,32)&&HasNal(codec,data,33)&&HasNal(codec,data,34);
+    return InspectAccessUnit(codec,data).parameter_sets;
 }
 inline bool AppendNal(std::vector<uint8_t>& out,const uint8_t* p,size_t n) {
     if(!p||!n||n>MaxAccessUnit-4||out.size()>MaxAccessUnit-4-n)return false;

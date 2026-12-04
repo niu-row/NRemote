@@ -3,20 +3,27 @@
 #include <cstdint>
 
 namespace nr {
-// Preserve the requested frame phase. Skip missed deadlines rather than
-// accumulating scheduler error or submitting a burst of stale frames.
+// Fresh desktop frames have priority. Maintain the negotiated maximum
+// cadence and send an occasional repeat while the desktop is unchanged
+// (decoder/layer keepalive, viewport changes and recovery).
 class FramePacer final {
 public:
     using Clock=std::chrono::steady_clock;
     FramePacer(uint32_t fps,Clock::time_point start):
         period_(std::chrono::nanoseconds(1000000000ll/fps)),next_(start){}
-    bool Take(Clock::time_point now) noexcept {
-        if(now<next_)return false;
-        next_+=period_*((now-next_)/period_+1);
-        return true;
+    bool Ready(Clock::time_point now) const noexcept {return now>=next_;}
+    bool RepeatDue(Clock::time_point now) const noexcept {
+        return !submitted_||now-last_>=std::chrono::milliseconds(100);
+    }
+    void Submitted(Clock::time_point now) noexcept {
+        last_=now;submitted_=true;
+        // Maintain phase for small scheduling jitter; resynchronize after
+        // a missed frame period. Never issue a catch-up burst.
+        next_=now-next_>=period_/2?now+period_:next_+period_;
     }
 private:
     Clock::duration period_;
-    Clock::time_point next_;
+    Clock::time_point next_,last_{};
+    bool submitted_=false;
 };
 }

@@ -32,7 +32,7 @@ internal sealed class RemoteViewer : IDisposable
     private readonly SemaphoreSlim _wake=new(0,1);
     private ulong _cursorShape;
     private long _lastCursor;
-    private readonly List<UiEvent> _events=[];
+    private List<UiEvent> _events=new(256),_draining=new(256);
     private readonly record struct UiEvent(int Kind,int X,int Y,uint Code,int Value,MediaViewport Raster=default);
     private nint _view;
     private MacMedia? _media;
@@ -74,9 +74,18 @@ internal sealed class RemoteViewer : IDisposable
         }
         catch{Cancel();}
     }
-    private UiEvent[] Drain()
+    private List<UiEvent> Drain()
     {
-        lock(_eventGate){var result=_events.ToArray();_events.Clear();return result;}
+        lock(_eventGate)
+        {
+            _draining.Clear();
+            (_events,_draining)=(_draining,_events);
+            return _draining;
+        }
+    }
+    private bool InputPending()
+    {
+        lock(_eventGate)return _events.Count!=0;
     }
     private DisplayIntent BuildIntent()
     {
@@ -126,10 +135,21 @@ internal sealed class RemoteViewer : IDisposable
             MacUi.VideoScale(_view,_offer,false);
             _lastStats=Stopwatch.GetTimestamp();
             MacUi.VideoCursor(_view,null,_offer.SeparateCursor);
+            long maintenance=0;
             while(!ct.IsCancellationRequested)
             {
+                // Input always runs first. Frequent pointer events do not
+                // multiply native status reads or opportunistic cursor RPCs.
+                await ApplyEventsAsync(Drain(),ct);
                 UpdateViewport();
-                var stats=_media.Stats();
+                var now=Stopwatch.GetTimestamp();
+                if(maintenance!=0&&Stopwatch.GetElapsedTime(maintenance,now)<TimeSpan.FromMilliseconds(16))
+                {
+                    await _wake.WaitAsync(TimeSpan.FromMilliseconds(16)-Stopwatch.GetElapsedTime(maintenance,now),ct);
+                    continue;
+                }
+                maintenance=now;
+                var stats=(_media??throw new IOException("Media receiver unavailable.")).Stats();
                 if(stats.Failed)throw new IOException($"媒体连接已中止：{stats.Error}。");
                 if(stats.Open&&stats.Processed>0&&!_readyReported){_readyReported=true;Interlocked.Exchange(ref _readyAt,Stopwatch.GetTimestamp());_ready?.Invoke();}
                 if(stats.Open&&stats.Processed>0&&!_inputReady&&_offer.InputGranted)
@@ -146,9 +166,9 @@ internal sealed class RemoteViewer : IDisposable
                 if(audioReady!=_audioReady){_audioReady=audioReady;MacUi.VideoAudio(_view,audioReady?1u:0u,_muted?1u:0u);}
                 bool scaleReady=stats.Open&&stats.Processed>0&&_offer.ScaleGranted;
                 if(scaleReady!=_scaleReady){_scaleReady=scaleReady;MacUi.VideoScale(_view,_offer,scaleReady);}
-                await ApplyEventsAsync(Drain(),ct);
-                if(_offer.SeparateCursor&&_inputReady&&
-                    (_lastCursor==0||Stopwatch.GetElapsedTime(_lastCursor)>=TimeSpan.FromMilliseconds(40)))
+                var cursorAge=_lastCursor==0?TimeSpan.MaxValue:Stopwatch.GetElapsedTime(_lastCursor);
+                if(_offer.SeparateCursor&&_inputReady&&cursorAge>=TimeSpan.FromMilliseconds(40)&&
+                    (!InputPending()||cursorAge>=TimeSpan.FromMilliseconds(120)))
                 {
                     _lastCursor=Stopwatch.GetTimestamp();
                     var cursor=await _session.ReadCursorAsync(_cursorShape,ct);
@@ -157,8 +177,6 @@ internal sealed class RemoteViewer : IDisposable
                         MacUi.VideoCursor(_view,cursor,true);_cursorShape=cursor.Shape;
                     }
                 }
-                stats=(_media??throw new IOException("Media receiver unavailable.")).Stats();
-                UpdateViewport();
                 if(_followPending&&!_manualScale&&_offer.DynamicFollow&&stats.Open&&stats.Processed>0&&
                     Stopwatch.GetElapsedTime(_lastLayout)>TimeSpan.FromMilliseconds(850)&&
                     (_lastFollow==0||Stopwatch.GetElapsedTime(_lastFollow)>TimeSpan.FromSeconds(2.5)))
@@ -209,8 +227,9 @@ internal sealed class RemoteViewer : IDisposable
         var transform=new ViewportTransform(frame,frame,size,_offer.Display.X,_offer.Display.Y,_mode,_zoom,_pan);
         _media.SetViewport(MediaViewport.Create(transform,frame,size));
     }
-    private async Task ApplyEventsAsync(UiEvent[] events,CancellationToken ct)
+    private async Task ApplyEventsAsync(List<UiEvent> events,CancellationToken ct)
     {
+        if(events.Count==0)return;
         var batch=new InputBatch();
         foreach(var e in events)
         {

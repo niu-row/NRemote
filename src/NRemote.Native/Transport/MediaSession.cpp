@@ -117,14 +117,21 @@ void host_worker(NrMedia& session,std::wstring display,uint32_t fps,uint32_t bit
                 ++session.processed;
             }
             now=std::chrono::steady_clock::now();
-            if(pacer.Take(now)) {
-                idr=idr || session.peer->TakeKeyframeRequest();
-                const auto ticks=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count()/100;
+            if(pacer.Ready(now)) {
+                idr|=session.peer->TakeKeyframeRequest();
                 session.failure_stage=1;
                 const auto source_start=nr::MediaClock::now();
-                hr=source->SubmitFrame(ticks,idr,0,&session.timing);
+                // Block briefly on the capture event only when there is no
+                // encoder output to drain. Never delay a pending encoded frame.
+                const auto timeout=source->EncoderIdle()&&!idr&&!pacer.RepeatDue(now)?4u:0u;
+                hr=source->CaptureLatest(timeout,&session.timing);
                 if(FAILED(hr)){finish(hr);return;}
-                if(hr==S_OK){idr=false;encode_timing.Accepted(ticks,source_start);}
+                now=nr::MediaClock::now();
+                const auto ticks=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count()/100;
+                hr=source->SubmitLatest(ticks,idr,pacer.RepeatDue(now));
+                if(FAILED(hr)){finish(hr);return;}
+                if(hr==S_OK){pacer.Submitted(now);idr=false;encode_timing.Accepted(ticks,source_start);}
+                if(hr==S_FALSE&&nr::MediaClock::now()-source_start>=1ms)continue;
             }
             wait.PollDelay();
         }

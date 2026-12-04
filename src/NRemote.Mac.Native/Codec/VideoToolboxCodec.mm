@@ -141,8 +141,9 @@ void Encoder::Output(OSStatus status,VTEncodeInfoFlags flags,CMSampleBufferRef s
         append(packet.annex_b,avcc.data()+pos,n);pos+=n;
     }
     if(pos!=length)throw std::runtime_error("Incomplete NAL");
-    packet.keyframe=RandomAccess(settings_.codec,packet.annex_b);
-    if(packet.keyframe&&!ParameterSets(settings_.codec,packet.annex_b)){idr_=true;return;}
+    const auto coded=InspectAccessUnit(settings_.codec,packet.annex_b);
+    packet.keyframe=coded.keyframe;
+    if(packet.keyframe&&!coded.parameter_sets){idr_=true;return;}
     if((Is444(settings_.codec)||IsHdr(settings_.codec))&&!HevcSpsMatches(settings_,packet.annex_b,packet.keyframe))throw std::runtime_error("Unexpected coded colour profile");
     std::lock_guard lock(mutex_);
     if(queue_.size()>=6||bytes_+packet.annex_b.size()>24*1024*1024){
@@ -150,6 +151,10 @@ void Encoder::Output(OSStatus status,VTEncodeInfoFlags flags,CMSampleBufferRef s
         if(!packet.keyframe)return;
     }
     bytes_+=packet.annex_b.size();queue_.push_back(std::move(packet));
+}
+bool Encoder::Idle(){
+    if(pending_.load()!=0)return false;
+    std::lock_guard lock(mutex_);return queue_.empty();
 }
 bool Encoder::Poll(EncodedAccessUnit& packet){
     std::lock_guard lock(mutex_);if(queue_.empty())return false;
@@ -187,7 +192,7 @@ void Decoder::Rebuild(){
 bool Decoder::Submit(const EncodedAccessUnit& packet){
     if(error_||packet.annex_b.empty()||packet.annex_b.size()>MaxAccessUnit)return false;
     if((Is444(settings_.codec)||IsHdr(settings_.codec))&&!HevcSpsMatches(settings_,packet.annex_b,packet.keyframe)){error_=-4;return false;}
-    bool changed=false;std::vector<uint8_t> avcc;
+    bool changed=false;size_t avcc_size=0;
     bool valid=true;
     VisitNals(packet.annex_b,[&](const uint8_t* data,size_t size){
         if(!valid)return;
@@ -199,25 +204,34 @@ bool Decoder::Submit(const EncodedAccessUnit& packet){
             if(size>65536){valid=false;return;}
             if(v.size()!=size||!std::equal(v.begin(),v.end(),data)){v.assign(data,data+size);changed=true;}
         }
-        uint32_t n=uint32_t(size);
-        avcc.insert(avcc.end(),{uint8_t(n>>24),uint8_t(n>>16),uint8_t(n>>8),uint8_t(n)});
-        avcc.insert(avcc.end(),data,data+size);
+        if(size>MaxAccessUnit-4||avcc_size>MaxAccessUnit-4-size){valid=false;return;}
+        avcc_size+=4+size;
     });
-    if(!valid||sps_.empty()||pps_.empty()||avcc.empty()||(IsHevc(settings_.codec)&&vps_.empty()))return false;
+    if(!valid||sps_.empty()||pps_.empty()||!avcc_size||(IsHevc(settings_.codec)&&vps_.empty()))return false;
     try{
         if(!session_||changed)Rebuild();
         CMBlockBufferRef block=nullptr;
-        check(CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,nullptr,avcc.size(),kCFAllocatorDefault,nullptr,0,avcc.size(),0,&block),"Allocating compressed sample");
-        auto hr=CMBlockBufferReplaceDataBytes(avcc.data(),block,0,avcc.size());
-        if(hr!=noErr){CFRelease(block);check(hr,"Writing compressed sample");}
+        check(CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,nullptr,avcc_size,kCFAllocatorDefault,nullptr,0,avcc_size,
+            kCMBlockBufferAssureMemoryNowFlag,&block),"Allocating compressed sample");
+        struct BlockGuard{CMBlockBufferRef block;~BlockGuard(){CFRelease(block);}} guard{block};
+        char* base=nullptr;size_t contiguous=0;
+        check(CMBlockBufferGetDataPointer(block,0,&contiguous,nullptr,&base),"Accessing compressed sample");
+        if(!base||contiguous<avcc_size)throw std::runtime_error("Noncontiguous compressed buffer");
+        auto dst=reinterpret_cast<uint8_t*>(base);
+        VisitNals(packet.annex_b,[&](const uint8_t* data,size_t size){
+            const auto n=uint32_t(size);
+            dst[0]=uint8_t(n>>24);dst[1]=uint8_t(n>>16);dst[2]=uint8_t(n>>8);dst[3]=uint8_t(n);
+            std::memcpy(dst+4,data,size);dst+=4+size;
+        });
         CMSampleTimingInfo timing{CMTimeMake(1,settings_.fps),CMTimeMake(packet.pts_100ns,10000000),kCMTimeInvalid};
-        size_t size=avcc.size();CMSampleBufferRef sample=nullptr;
-        hr=CMSampleBufferCreateReady(kCFAllocatorDefault,block,format_,1,1,&timing,1,&size,&sample);
-        CFRelease(block);check(hr,"Creating compressed sample");
+        size_t size=avcc_size;CMSampleBufferRef sample=nullptr;
+        auto hr=CMSampleBufferCreateReady(kCFAllocatorDefault,block,format_,1,1,&timing,1,&size,&sample);
+        check(hr,"Creating compressed sample");
         VTDecodeInfoFlags flags=0;
         hr=VTDecompressionSessionDecodeFrame(session_,sample,0,nullptr,&flags);CFRelease(sample);
         check(hr,"Decoding video");
-        check(VTDecompressionSessionWaitForAsynchronousFrames(session_),"Completing decode");
+        // Both asynchronous and temporal decode flags are clear; the
+        // VideoToolbox callback is guaranteed to finish before return.
         return error_.load()==0;
     }catch(...){error_=-1;return false;}
 }

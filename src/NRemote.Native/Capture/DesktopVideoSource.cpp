@@ -49,10 +49,10 @@ DesktopVideoSource::~DesktopVideoSource() {
     if(capture_)nr_capture_close(capture_);
 }
 
-HRESULT DesktopVideoSource::SubmitFrame(int64_t pts_100ns,bool force_idr,uint32_t timeout,MediaTiming* timing) {
+HRESULT DesktopVideoSource::CaptureLatest(uint32_t timeout,MediaTiming* timing) {
     const auto capture_start=MediaClock::now();
     NrFrame info{};
-    HRESULT hr=nr_capture_next(capture_,timeout,&info);
+    HRESULT hr=nr_capture_next(capture_,fresh_?0:timeout,&info);
     if(FAILED(hr))return hr;
     if(hr==S_OK) {
         if(info.width!=settings_.width || info.height!=settings_.height ||
@@ -64,10 +64,19 @@ HRESULT DesktopVideoSource::SubmitFrame(int64_t pts_100ns,bool force_idr,uint32_
         current.Attach(static_cast<ID3D11Device*>(device));
         frame_.Attach(static_cast<ID3D11Texture2D*>(texture));
         if(current.Get()!=device_.Get())return MF_E_TRANSFORM_STREAM_CHANGE;
+        ++revision_;fresh_=true;
+        if(timing)timing->Observe(MediaStage::Capture,capture_start);
     }
-    // Unchanged desktops can repeat the last texture; no raw frame queue or readback.
-    if(timing)timing->Observe(MediaStage::Capture,capture_start);
-    return encoder_->Submit(frame_.Get(),pts_100ns,force_idr);
+    return hr;
+}
+
+HRESULT DesktopVideoSource::SubmitLatest(int64_t pts_100ns,bool force_idr,bool repeat) {
+    if(!fresh_&&!force_idr&&!repeat)return S_FALSE;
+    // A rejected input does not discard the last captured image. Retry it
+    // or replace it with a newer image as soon as the encoder has capacity.
+    const auto hr=encoder_->Submit(frame_.Get(),pts_100ns,force_idr,revision_);
+    if(hr==S_OK)fresh_=false;
+    return hr;
 }
 
 HRESULT DesktopVideoSource::Poll(EncodedAccessUnit& packet) {
@@ -105,7 +114,8 @@ NR_API int32_t nr_desktop_encode_probe(const wchar_t* display_id,uint32_t fps,ui
             }
             if(result->frames_out>=3 && result->keyframes>0){result->stage=3;return S_OK;}
             if(result->frames_in<8){
-                hr=source->SubmitFrame(10000000ll*result->frames_in/fps,result->frames_in==0,1);
+                hr=source->CaptureLatest(1);
+                if(SUCCEEDED(hr))hr=source->SubmitLatest(10000000ll*result->frames_in/fps,result->frames_in==0,true);
                 if(FAILED(hr)){result->error=hr;return hr;}
                 if(hr==S_OK)++result->frames_in;
             }

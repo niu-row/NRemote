@@ -38,7 +38,7 @@ internal sealed class InputLease : IDisposable
     [DllImport("NRemote.Native.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
     private static extern int nr_input_open(string display, int x, int y, uint width, uint height, out InputLeaseHandle lease);
     [DllImport("NRemote.Native.dll", ExactSpelling = true)]
-    private static extern int nr_input_send(InputLeaseHandle lease, [In] NativeInputEvent[] input, uint count);
+    private static extern unsafe int nr_input_send(InputLeaseHandle lease, NativeInputEvent* input, uint count);
     [DllImport("NRemote.Native.dll", ExactSpelling = true, EntryPoint = "nr_input_close")]
     internal static extern void Close(nint lease);
 
@@ -48,15 +48,21 @@ internal sealed class InputLease : IDisposable
             display.Current.Width, display.Current.Height, out _handle));
     }
 
-    public void Send(InputBatch batch)
+    public unsafe void Send(InputBatch batch)
     {
         DesktopProtocol.Validate(batch);
-        var events = batch.Events.Select(x => new NativeInputEvent
+        int count=batch.Events.Count;
+        NativeInputEvent* events=stackalloc NativeInputEvent[count];
+        for(int i=0;i<count;++i)
         {
-            Kind = (uint)x.Kind, X = x.X, Y = x.Y, Code = x.Code, Down = x.Down ? 1u : 0u,
-            Extended = x.Extended ? 1u : 0u, Wheel = x.Wheel
-        }).ToArray();
-        Marshal.ThrowExceptionForHR(nr_input_send(_handle, events, (uint)events.Length));
+            var x=batch.Events[i];
+            events[i]=new NativeInputEvent
+            {
+                Kind=(uint)x.Kind,X=x.X,Y=x.Y,Code=x.Code,Down=x.Down?1u:0u,
+                Extended=x.Extended?1u:0u,Wheel=x.Wheel
+            };
+        }
+        Marshal.ThrowExceptionForHR(nr_input_send(_handle,events,(uint)count));
     }
 
     public CursorState ReadCursor(uint generation,ulong knownShape)

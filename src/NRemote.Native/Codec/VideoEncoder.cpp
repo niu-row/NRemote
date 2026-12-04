@@ -11,6 +11,7 @@
 #include <cstring>
 #include <new>
 #include <limits>
+#include <utility>
 
 namespace nr {
 namespace {
@@ -175,6 +176,11 @@ HRESULT VideoEncoder::Initialize(ID3D11Device* device, IMFActivate* activation, 
     NR_TRY(transform_->SetOutputType(output_id_, output.Get(), 0));
     NR_TRY(media_type(settings, input_subtype(settings.codec), &input));
     NR_TRY(transform_->SetInputType(input_id_, input.Get(), 0));
+    MFT_INPUT_STREAM_INFO input_info{};
+    // Only reuse input pixels with a transform that does not process its
+    // input in-place. Samples and timestamps themselves are always distinct.
+    can_reuse_conversion_=SUCCEEDED(transform_->GetInputStreamInfo(input_id_,&input_info))&&
+        !(input_info.dwFlags&MFT_INPUT_STREAM_PROCESSES_IN_PLACE);
     UpdateSequenceHeader(); // Some hardware transforms publish headers with their first IDR.
     NR_TRY(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0));
     NR_TRY(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
@@ -230,24 +236,34 @@ HRESULT VideoEncoder::Convert(ID3D11Texture2D* bgra, ComPtr<ID3D11Texture2D>& nv
     NR_TRY(device_->CreateTexture2D(&desc, nullptr, &nv12));
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv{};
     iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-    ComPtr<ID3D11VideoProcessorInputView> in_view;
-    NR_TRY(video_device_->CreateVideoProcessorInputView(bgra, vp_enum_.Get(), &iv, &in_view));
+    if(input_texture_.Get()!=bgra||!input_view_){
+        ComPtr<ID3D11VideoProcessorInputView> view;
+        NR_TRY(video_device_->CreateVideoProcessorInputView(bgra,vp_enum_.Get(),&iv,&view));
+        input_texture_=bgra;input_view_=std::move(view);
+    }
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{};
     ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
     ComPtr<ID3D11VideoProcessorOutputView> out_view;
     NR_TRY(video_device_->CreateVideoProcessorOutputView(nv12.Get(), vp_enum_.Get(), &ov, &out_view));
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
-    stream.Enable = TRUE; stream.pInputSurface = in_view.Get();
+    stream.Enable = TRUE; stream.pInputSurface = input_view_.Get();
     NR_TRY(video_context_->VideoProcessorBlt(processor_.Get(), out_view.Get(), 0, 1, &stream));
     return device_->GetDeviceRemovedReason();
 }
 
-HRESULT VideoEncoder::Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool force_idr) {
+HRESULT VideoEncoder::Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool force_idr,uint64_t source_revision) {
     NR_TRY(PumpEvents());
     // Backpressure drops only unsubmitted source frames, never a coded reference frame.
-    if (!needs_input_ || have_output_ > 4) return S_FALSE;
+    if(pending_.Stalled(EncoderWindow::Clock::now()))return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    if(!needs_input_||have_output_>0||pending_.Full())return S_FALSE;
     ComPtr<ID3D11Texture2D> nv12;
-    NR_TRY(Convert(bgra, nv12));
+    if(can_reuse_conversion_&&source_revision&&source_revision==converted_revision_&&converted_)
+        nv12=converted_;
+    else{
+        NR_TRY(Convert(bgra,nv12));
+        if(can_reuse_conversion_&&source_revision){converted_=nv12;converted_revision_=source_revision;}
+        else{converted_.Reset();converted_revision_=0;}
+    }
     ComPtr<IMFMediaBuffer> buffer;
     NR_TRY(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12.Get(), 0, FALSE, &buffer));
     DWORD maximum=0;
@@ -266,6 +282,7 @@ HRESULT VideoEncoder::Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool forc
     if (hr == MF_E_NOTACCEPTING) return S_FALSE;
     NR_TRY(hr);
     --needs_input_;
+    pending_.Accept(pts_100ns,EncoderWindow::Clock::now());
     return S_OK;
 }
 
@@ -323,12 +340,17 @@ HRESULT VideoEncoder::ReadOutput(EncodedAccessUnit& packet) {
     NR_TRY(buffer->Lock(&data,nullptr,&length));
     struct Unlock { IMFMediaBuffer* b; ~Unlock(){ b->Unlock(); } } unlock{buffer.Get()};
     if (!NormalizeAnnexB(data,length,packet.annex_b)) return MF_E_INVALID_STREAM_DATA;
-    sample->GetSampleTime(&packet.pts_100ns);
-    packet.keyframe = RandomAccess(settings_.codec,packet.annex_b);
+    const auto coded=InspectAccessUnit(settings_.codec,packet.annex_b);
+    const HRESULT timestamp=sample->GetSampleTime(&packet.pts_100ns);
+    if(coded.picture){
+        NR_TRY(timestamp);
+        pending_.CompleteThrough(packet.pts_100ns);
+    }
+    packet.keyframe=coded.keyframe;
     // Remember complete parameter sets from actual coded output, including
     // MFTs that emit a configuration-only sample before the first keyframe.
     const bool hevc=IsHevc(settings_.codec);
-    if(ParameterSets(settings_.codec,packet.annex_b)){
+    if(coded.parameter_sets){
         std::vector<uint8_t> headers;
         VisitNals(packet.annex_b,[&](const uint8_t* p,size_t n){
             int type=NalType(settings_.codec,p,n);
@@ -336,7 +358,7 @@ HRESULT VideoEncoder::ReadOutput(EncodedAccessUnit& packet) {
         });
         if(headers.size()<=65536&&ParameterSets(settings_.codec,headers))sequence_header_=std::move(headers);
     }
-    if(packet.keyframe&&!ParameterSets(settings_.codec,packet.annex_b)){
+    if(packet.keyframe&&!coded.parameter_sets){
         UpdateSequenceHeader();
         if(sequence_header_.empty()||sequence_header_.size()+packet.annex_b.size()>MaxAccessUnit)return MF_E_INVALID_STREAM_DATA;
         packet.annex_b.insert(packet.annex_b.begin(),sequence_header_.begin(),sequence_header_.end());

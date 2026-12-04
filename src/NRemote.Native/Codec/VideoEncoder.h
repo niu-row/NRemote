@@ -1,5 +1,6 @@
 #pragma once
 #include "../../NRemote.Media/Codec/VideoTypes.h"
+#include "../../NRemote.Media/Timing/EncoderWindow.h"
 #include <Windows.h>
 #include <d3d11.h>
 #include <mfapi.h>
@@ -22,8 +23,9 @@ public:
     static HRESULT Create(ID3D11Device* device, const EncoderSettings& settings,
                           std::unique_ptr<VideoEncoder>& out);
     ~VideoEncoder();
-    HRESULT Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool force_idr);
+    HRESULT Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool force_idr,uint64_t source_revision=0);
     HRESULT Poll(EncodedAccessUnit& packet);
+    bool Idle() const noexcept {return pending_.Empty()&&have_output_==0;}
     const std::wstring& Name() const noexcept { return name_; }
     VideoEncoder(const VideoEncoder&) = delete;
     VideoEncoder& operator=(const VideoEncoder&) = delete;
@@ -44,12 +46,17 @@ private:
     ComPtr<ID3D11VideoContext> video_context_;
     ComPtr<ID3D11VideoProcessorEnumerator> vp_enum_;
     ComPtr<ID3D11VideoProcessor> processor_;
+    ComPtr<ID3D11Texture2D> converted_,input_texture_;
+    ComPtr<ID3D11VideoProcessorInputView> input_view_;
+    uint64_t converted_revision_=0;
+    bool can_reuse_conversion_=false;
     ComPtr<IMFDXGIDeviceManager> manager_;
     ComPtr<IMFActivate> activation_;
     ComPtr<IMFTransform> transform_;
     ComPtr<IMFMediaEventGenerator> events_;
     DWORD input_id_ = 0, output_id_ = 0;
     unsigned needs_input_ = 0, have_output_ = 0;
+    EncoderWindow pending_;
     bool streaming_ = false;
     std::wstring name_;
     std::vector<uint8_t> sequence_header_;
