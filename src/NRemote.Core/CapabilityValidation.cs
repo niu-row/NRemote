@@ -8,7 +8,9 @@ internal static class CapabilityValidation
     {
         if (capabilities.HostOs.Length > 256 || capabilities.Displays.Count > 32 ||
             capabilities.FileSessionToken.Length is not (0 or FileTransferProtocol.TokenBytes) ||
-            capabilities.ResumeToken.Length is not (0 or 32))
+            capabilities.ResumeToken.Length is not (0 or 32) ||
+            capabilities.InputSessionToken.Length is not (0 or InputChannelScope.TokenBytes) ||
+            !capabilities.DesktopStreaming && capabilities.InputSessionToken.Length != 0)
             throw new InvalidDataException("Host capabilities exceed limits.");
         var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var display in capabilities.Displays)

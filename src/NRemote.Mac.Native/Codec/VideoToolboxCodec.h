@@ -45,7 +45,7 @@ public:
     ~Decoder();
     Decoder(const Decoder&)=delete;
     Decoder& operator=(const Decoder&)=delete;
-    bool Submit(const EncodedAccessUnit& packet);
+    bool Submit(EncodedAccessUnit& packet);
     CVPixelBufferRef Take(int64_t* pts=nullptr); // caller owns the returned reference
     int Error()const noexcept{return error_.load();}
 private:

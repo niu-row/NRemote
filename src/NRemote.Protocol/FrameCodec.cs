@@ -31,12 +31,12 @@ public static class FrameCodec
         }
     }
 
-    public static async ValueTask<Envelope> ReadAsync(Stream stream, CancellationToken ct)
+    public static async ValueTask<Envelope> ReadAsync(Stream stream, CancellationToken ct, int maxLength = MaxLength)
     {
         var header = new byte[4];
         await stream.ReadExactlyAsync(header, ct).ConfigureAwait(false);
         var length = BinaryPrimitives.ReadInt32BigEndian(header);
-        if (length is <= 0 or > MaxLength)
+        if (length <= 0 || length > MaxLength || length > maxLength)
             throw new InvalidDataException("Invalid message length.");
         bool pooled = length >= 4096;
         var bytes = pooled ? ArrayPool<byte>.Shared.Rent(length) : new byte[length];

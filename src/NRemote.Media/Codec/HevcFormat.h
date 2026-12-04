@@ -108,7 +108,7 @@ inline HevcFormat ReadSps(const uint8_t* data,size_t n){
     return f;
 }
 }
-inline bool HevcSpsMatches(const EncoderSettings& settings,const std::vector<uint8_t>& packet,bool require_sps=false) noexcept {
+inline bool HevcSpsMatches(const EncoderSettings& settings,const VideoBytes& packet,bool require_sps=false) noexcept {
     if(!IsHevc(settings.codec))return true;
     bool seen=false,valid=true;
     try{

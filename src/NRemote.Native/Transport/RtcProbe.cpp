@@ -93,7 +93,7 @@ HRESULT probe(const char* address,uint32_t width,uint32_t height,NrRtcProbe& res
             if(hr==S_FALSE)break;
             NR_TRY(hr);
             ++result.encoded;
-            if(!sender->Send(packet))return E_FAIL;
+            if(!sender->Send(std::move(packet)))return E_FAIL;
         }
         for(int i=0;i<8;++i) {
             if(!receiver->Receive(packet,0ms))break;

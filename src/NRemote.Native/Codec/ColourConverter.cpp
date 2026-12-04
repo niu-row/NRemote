@@ -111,10 +111,14 @@ HRESULT ColourConverter::Convert(ID3D11Texture2D* source,ComPtr<ID3D11Texture2D>
     if(d.Width!=settings_.width||d.Height!=settings_.height||d.ArraySize!=1||d.MipLevels!=1||
        d.Format!=(Is444(settings_.codec)?DXGI_FORMAT_B8G8R8A8_UNORM:DXGI_FORMAT_R16G16B16A16_FLOAT))
         return MF_E_INVALIDMEDIATYPE;
-    ComPtr<ID3D11ShaderResourceView> srv;NR_TRY(device_->CreateShaderResourceView(source,nullptr,&srv));
+    if(source_.Get()!=source||!source_view_){
+        ComPtr<ID3D11ShaderResourceView> view;
+        NR_TRY(device_->CreateShaderResourceView(source,nullptr,&view));
+        source_=source;source_view_=std::move(view);
+    }
     ComPtr<ID3D11UnorderedAccessView> a,b;
     NR_TRY(Allocate(result,a,b));
-    ID3D11ShaderResourceView* inputs[]={srv.Get()};
+    ID3D11ShaderResourceView* inputs[]={source_view_.Get()};
     ID3D11UnorderedAccessView* outputs[]={a.Get()};
     context_->CSSetShaderResources(0,1,inputs);
     context_->CSSetShader(luma_.Get(),nullptr,0);

@@ -65,6 +65,9 @@ public static class SessionClient
             if (capabilities.PayloadCase != Envelope.PayloadOneofCase.Capabilities)
                 throw new InvalidDataException("Expected host capabilities.");
             CapabilityValidation.Validate(capabilities.Capabilities);
+            if(capabilities.Capabilities.DesktopStreaming&&
+                capabilities.Capabilities.InputSessionToken.Length!=InputChannelScope.TokenBytes)
+                throw new InvalidDataException("Missing dedicated input capability.");
             token.ThrowIfCancellationRequested();
             if (!trust.RememberIfCurrent(id, remote.Name, revision))
                 throw new AuthenticationException("Device authorization revoked.");

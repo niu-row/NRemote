@@ -63,7 +63,12 @@ struct PointerOverlay {
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11Buffer> constants;
-    ComPtr<ID3D11ShaderResourceView> cursor;
+    ComPtr<ID3D11ShaderResourceView> cursor,base_view;
+    ComPtr<ID3D11RenderTargetView> target_view;
+    ID3D11Texture2D* base_texture=nullptr;
+    ID3D11Texture2D* output_texture=nullptr;
+    D3D11_BOX previous_pointer{};
+    bool composed_current=false;
     POINT position{};
     UINT width=0,height=0,type=0;
     bool visible=false;
@@ -124,6 +129,8 @@ struct PointerOverlay {
             position.x<int64_t(w)&&position.y<int64_t(h);
     }
 
+    void InvalidateComposite() noexcept {composed_current=false;}
+
     HRESULT Draw(ID3D11Device* device,ID3D11DeviceContext* ctx,ID3D11Texture2D* base,ID3D11Texture2D* output) {
         NR_CAPTURE_TRY(Initialize(device));
         D3D11_TEXTURE2D_DESC d{};base->GetDesc(&d);
@@ -131,24 +138,31 @@ struct PointerOverlay {
         const LONG right=static_cast<LONG>(std::min<int64_t>(d.Width,int64_t(position.x)+width));
         const LONG bottom=static_cast<LONG>(std::min<int64_t>(d.Height,int64_t(position.y)+height));
         if(right<=left||bottom<=top)return E_INVALIDARG;
-        ComPtr<ID3D11ShaderResourceView> baseView;ComPtr<ID3D11RenderTargetView> target;
-        NR_CAPTURE_TRY(device->CreateShaderResourceView(base,nullptr,&baseView));
-        NR_CAPTURE_TRY(device->CreateRenderTargetView(output,nullptr,&target));
-        ctx->CopyResource(output,base);
+        if(base_texture!=base||output_texture!=output||!base_view||!target_view){
+            ComPtr<ID3D11ShaderResourceView> srv;ComPtr<ID3D11RenderTargetView> rtv;
+            NR_CAPTURE_TRY(device->CreateShaderResourceView(base,nullptr,&srv));
+            NR_CAPTURE_TRY(device->CreateRenderTargetView(output,nullptr,&rtv));
+            base_view=std::move(srv);target_view=std::move(rtv);
+            base_texture=base;output_texture=output;InvalidateComposite();
+        }
+        if(!composed_current)ctx->CopyResource(output,base);
+        else ctx->CopySubresourceRegion(output,0,previous_pointer.left,previous_pointer.top,0,base,0,&previous_pointer);
         struct Data { LONG x,y;UINT kind,hdr; } cb{position.x,position.y,type,d.Format==DXGI_FORMAT_R16G16B16A16_FLOAT?1u:0u};
         ctx->UpdateSubresource(constants.Get(),0,nullptr,&cb,0,0);
         const D3D11_VIEWPORT viewport{float(left),float(top),float(right-left),float(bottom-top),0,1};
         ctx->RSSetViewports(1,&viewport);ctx->RSSetState(nullptr);
         ctx->IASetInputLayout(nullptr);ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(vs.Get(),nullptr,0);ctx->GSSetShader(nullptr,nullptr,0);ctx->PSSetShader(ps.Get(),nullptr,0);
-        ID3D11ShaderResourceView* inputs[]={baseView.Get(),cursor.Get()};
-        ID3D11Buffer* buffer=constants.Get();ID3D11RenderTargetView* rtv=target.Get();
+        ID3D11ShaderResourceView* inputs[]={base_view.Get(),cursor.Get()};
+        ID3D11Buffer* buffer=constants.Get();ID3D11RenderTargetView* rtv=target_view.Get();
         ctx->PSSetShaderResources(0,2,inputs);ctx->PSSetConstantBuffers(0,1,&buffer);
         ctx->OMSetBlendState(nullptr,nullptr,0xffffffff);ctx->OMSetDepthStencilState(nullptr,0);
         ctx->OMSetRenderTargets(1,&rtv,nullptr);ctx->Draw(3,0);
         inputs[0]=inputs[1]=nullptr;rtv=nullptr;buffer=nullptr;
         ctx->PSSetShaderResources(0,2,inputs);ctx->PSSetConstantBuffers(0,1,&buffer);
         ctx->OMSetRenderTargets(0,nullptr,nullptr);ctx->VSSetShader(nullptr,nullptr,0);ctx->PSSetShader(nullptr,nullptr,0);
+        previous_pointer={UINT(left),UINT(top),0,UINT(right),UINT(bottom),1};
+        composed_current=true;
         return device->GetDeviceRemovedReason();
     }
 };
@@ -269,6 +283,7 @@ NR_API int32_t nr_capture_next(NrCapture* capture, uint32_t timeout_ms, NrFrame*
         const bool newDesktop=metadata.LastPresentTime.QuadPart!=0||!capture->desktop;
         if(!newDesktop&&metadata.LastMouseUpdateTime.QuadPart==0&&!metadata.PointerShapeBufferSize)return S_FALSE;
         if(newDesktop){
+            capture->pointer.InvalidateComposite();
             ComPtr<ID3D11Texture2D> source;
             NR_CAPTURE_TRY(resource.As(&source));
             D3D11_TEXTURE2D_DESC desc{};source->GetDesc(&desc);

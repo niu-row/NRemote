@@ -59,6 +59,6 @@ private:
     EncoderWindow pending_;
     bool streaming_ = false;
     std::wstring name_;
-    std::vector<uint8_t> sequence_header_;
+    VideoBytes sequence_header_;
 };
 }

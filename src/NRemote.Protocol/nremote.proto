@@ -63,6 +63,7 @@ message Capabilities {
   bytes file_session_token = 8; // Private, random capability on approved TLS control session.
   bool system_audio = 9;
   bytes resume_token = 10; // Private control capability; never exposed in UI state.
+  bytes input_session_token = 11; // Dedicated authenticated input channel for this control session.
 }
 message Heartbeat { uint64 nonce = 1; }
 message Close { string reason = 1; }
@@ -87,6 +88,7 @@ message Envelope {
     FileDigest file_digest = 17;
     CursorQuery cursor_query = 18;
     CursorState cursor_state = 19;
+    InputOpen input_open = 20;
   }
 }
 
@@ -147,6 +149,7 @@ message InputEvent {
   bool extended = 6;
   sint32 wheel = 7;
 }
+message InputOpen { bytes token = 1; }
 message InputBatch { repeated InputEvent events = 1; uint32 generation = 2; }
 message CursorQuery { uint32 generation = 1; uint64 known_shape = 2; }
 message CursorState {

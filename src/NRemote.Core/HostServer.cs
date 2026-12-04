@@ -20,6 +20,7 @@ public sealed class HostServer : IAsyncDisposable
     private readonly ITextClipboard? _clipboard;
     private readonly IFileTransferInteraction? _files;
     private FileTransferScope? _fileScope;
+    private InputChannelScope? _inputScope;
     private int _controlBusy;
     private readonly object _controlGate = new();
     private bool _suspended;
@@ -175,6 +176,13 @@ public sealed class HostServer : IAsyncDisposable
                     else await scope.HandleAsync(tcp, ssl, id, first.FileOpen, stop).ConfigureAwait(false);
                     return;
                 }
+                if(first.PayloadCase==Envelope.PayloadOneofCase.InputOpen)
+                {
+                    var scope=Volatile.Read(ref _inputScope);
+                    if(scope is null)await SecureHandshake.WriteDecisionAsync(ssl,false,stop).ConfigureAwait(false);
+                    else await scope.HandleAsync(tcp,ssl,id,first.InputOpen,stop).ConfigureAwait(false);
+                    return;
+                }
                 var hello = SecureHandshake.ValidateHello(first);
                 using var control = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 var revision = _trust.Revision(id);
@@ -227,6 +235,7 @@ public sealed class HostServer : IAsyncDisposable
     {
         IHostDesktopSession? desktop = null;
         FileTransferScope? fileScope = null;
+        InputChannelScope? inputScope=null;
         bool cleanupFailed = false;
         bool interrupted = false;
         ByteString resumeToken = ByteString.Empty;
@@ -234,6 +243,7 @@ public sealed class HostServer : IAsyncDisposable
 
         async Task EndDesktopAsync()
         {
+            inputScope?.Detach(false);
             var ending = desktop;
             desktop = null; // Exactly one owner disposes the session.
             if (ending is null) return;
@@ -277,6 +287,14 @@ public sealed class HostServer : IAsyncDisposable
                 // an unexpected interruption and an explicit durable grant.
                 resumeToken = ByteString.CopyFrom(RandomNumberGenerator.GetBytes(32));
                 caps.ResumeToken = resumeToken;
+                caps.InputSessionToken=ByteString.Empty;
+                if(caps.DesktopStreaming)
+                {
+                    inputScope=new InputChannelScope(id,((IPEndPoint)tcp.Client.LocalEndPoint!).Address,
+                        endpoint.Address,_trust,stop,tcp.Dispose,revision);
+                    Volatile.Write(ref _inputScope,inputScope);
+                    caps.InputSessionToken=inputScope.Token;
+                }
                 caps.FileSessionToken = ByteString.Empty;
                 if (_files is not null && (_allowFileRequests?.Invoke(peer) ?? true))
                 {
@@ -298,7 +316,8 @@ public sealed class HostServer : IAsyncDisposable
                 if (!_trust.Contains(id)) throw new AuthenticationException("Device authorization revoked.");
                 // A failed media pipeline must still permit an explicit stop
                 // so that the original display lease can be restored.
-                if (desktop is not null && request.PayloadCase != Envelope.PayloadOneofCase.DesktopStop && !desktop.IsHealthy)
+                if (request.PayloadCase != Envelope.PayloadOneofCase.DesktopStop &&
+                    (inputScope?.Failed==true||desktop is not null&&!desktop.IsHealthy))
                     throw new IOException("Desktop media session failed.");
                 switch (request.PayloadCase)
                 {
@@ -358,6 +377,7 @@ public sealed class HostServer : IAsyncDisposable
                         DesktopProtocol.ValidateSdp(answer.DesktopAnswer.Sdp);
                         await desktop.ApplyAnswerAsync(answer.DesktopAnswer, token).ConfigureAwait(false);
                         if (!_trust.Contains(id)) throw new AuthenticationException("Device authorization revoked.");
+                        inputScope?.Attach(desktop);
                         await SecureHandshake.WriteDecisionAsync(ssl, true, token).ConfigureAwait(false);
                         StateChanged?.Invoke(new(desktop.Offer.InputGranted ? "Controlling" : "Viewing", peer.PeerName, id));
                         break;
@@ -370,7 +390,9 @@ public sealed class HostServer : IAsyncDisposable
                         using var negotiation = CancellationTokenSource.CreateLinkedTokenSource(stop);
                         negotiation.CancelAfter(TimeSpan.FromSeconds(40));
                         var token = negotiation.Token;
+                        inputScope?.Detach(true);
                         var result = await desktop.ResizeAsync(request.DesktopResize, token).ConfigureAwait(false);
+                        if(!result.Accepted)inputScope?.Attach(desktop);
                         if (!_trust.Contains(id)) throw new AuthenticationException("Device authorization revoked.");
                         await FrameCodec.WriteAsync(ssl, new Envelope { DesktopOffer = result }, token).ConfigureAwait(false);
                         if (!result.Accepted) break;
@@ -381,26 +403,14 @@ public sealed class HostServer : IAsyncDisposable
                         DesktopProtocol.ValidateSdp(answer.DesktopAnswer.Sdp);
                         await desktop.ApplyAnswerAsync(answer.DesktopAnswer, token).ConfigureAwait(false);
                         if (!_trust.Contains(id)) throw new AuthenticationException("Device authorization revoked.");
+                        inputScope?.Attach(desktop);
                         await SecureHandshake.WriteDecisionAsync(ssl, true, token).ConfigureAwait(false);
                         break;
                     }
-                    case Envelope.PayloadOneofCase.InputBatch:
-                        if (desktop is null || !desktop.Offer.InputGranted)
-                            throw new AuthenticationException("Remote input permission not granted.");
-                        if (request.InputBatch.Generation != desktop.Offer.Generation)
-                            throw new InvalidDataException("Stale input generation.");
-                        DesktopProtocol.Validate(request.InputBatch);
-                        desktop.HandleInput(request.InputBatch);
-                        await SecureHandshake.WriteDecisionAsync(ssl, true, idle.Token).ConfigureAwait(false);
-                        break;
                     case Envelope.PayloadOneofCase.CursorQuery:
                     {
-                        var query=request.CursorQuery;
-                        if(desktop is null||!desktop.Offer.SeparateCursor||!desktop.Offer.InputGranted||
-                            query.Generation!=desktop.Offer.Generation)
-                            throw new AuthenticationException("Separate cursor is not authorized.");
-                        var cursor=desktop.ReadCursor(query.KnownShape);
-                        DesktopProtocol.ValidateCursor(cursor,desktop.Offer,query.KnownShape);
+                        var cursor=(inputScope??throw new AuthenticationException("Separate cursor is not authorized."))
+                            .ReadCursor(request.CursorQuery);
                         await FrameCodec.WriteAsync(ssl,new Envelope{CursorState=cursor},idle.Token).ConfigureAwait(false);
                         break;
                     }
@@ -451,13 +461,17 @@ public sealed class HostServer : IAsyncDisposable
         finally
         {
             Volatile.Write(ref _fileScope, null);
+            Volatile.Write(ref _inputScope,null);
+            inputScope?.Detach(false);
+            var closingInput=inputScope?.DisposeAsync().AsTask();
             var closingFiles = fileScope?.DisposeAsync().AsTask();
             try
             {
                 try { await EndDesktopAsync().ConfigureAwait(false); }
                 catch (Exception ex) when (ex is IOException or InvalidOperationException or TimeoutException or
                     OperationCanceledException or System.Runtime.InteropServices.COMException) { }
-                if (closingFiles is not null) await closingFiles.ConfigureAwait(false);
+                try{if(closingInput is not null)await closingInput.ConfigureAwait(false);}
+                finally{if(closingFiles is not null)await closingFiles.ConfigureAwait(false);}
             }
             finally
             {

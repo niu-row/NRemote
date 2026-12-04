@@ -379,7 +379,7 @@ void host_worker(NrMacMedia& media){
                     for(int i=0;i<8&&media.encoder->Poll(packet);++i){
                         encode_timing.Output(packet.pts_100ns,media.counters->timing);
                         const auto sent=nr::MediaClock::now();
-                        if(!media.peer->Send(packet))idr=true;else ++media.processed;
+                        if(!media.peer->Send(std::move(packet)))idr=true;else ++media.processed;
                         media.counters->timing.Observe(nr::MediaStage::Send,sent);
                     }
                     now=std::chrono::steady_clock::now();

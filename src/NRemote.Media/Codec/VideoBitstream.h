@@ -12,22 +12,24 @@ inline constexpr size_t MaxAccessUnit=16u*1024u*1024u;
 
 // Visit Annex-B NAL units (the same representation on both platforms).
 template<class Visitor>
-inline void VisitNals(const std::vector<uint8_t>& data,Visitor&& visitor) {
+inline void VisitNals(const VideoBytes& data,Visitor&& visitor) {
+    const auto* bytes=reinterpret_cast<const uint8_t*>(data.data());
+    const auto length=data.size();
     size_t begin=0;bool started=false;
-    for(size_t i=0;i+2<data.size();){
-        auto zero=static_cast<const uint8_t*>(std::memchr(data.data()+i,0,data.size()-i-2));
+    for(size_t i=0;i+2<length;){
+        auto zero=static_cast<const uint8_t*>(std::memchr(bytes+i,0,length-i-2));
         if(!zero)break;
-        i=static_cast<size_t>(zero-data.data());
+        i=static_cast<size_t>(zero-bytes);
         size_t prefix=0;
-        if(!data[i]&&!data[i+1]){
-            if(data[i+2]==1)prefix=3;
-            else if(i+3<data.size()&&!data[i+2]&&data[i+3]==1)prefix=4;
+        if(!bytes[i]&&!bytes[i+1]){
+            if(bytes[i+2]==1)prefix=3;
+            else if(i+3<length&&!bytes[i+2]&&bytes[i+3]==1)prefix=4;
         }
         if(!prefix){++i;continue;}
-        if(started&&i>begin)visitor(data.data()+begin,i-begin);
+        if(started&&i>begin)visitor(bytes+begin,i-begin);
         begin=i+prefix;started=true;i=begin;
     }
-    if(started&&begin<data.size())visitor(data.data()+begin,data.size()-begin);
+    if(started&&begin<length)visitor(bytes+begin,length-begin);
 }
 inline int NalType(VideoCodec codec,const uint8_t* p,size_t n) noexcept {
     if(!p||!n||(p[0]&0x80))return -1;
@@ -39,7 +41,7 @@ inline int NalType(VideoCodec codec,const uint8_t* p,size_t n) noexcept {
 struct AccessUnitInfo {
     bool keyframe=false,parameter_sets=false,picture=false;
 };
-inline AccessUnitInfo InspectAccessUnit(VideoCodec codec,const std::vector<uint8_t>& data) {
+inline AccessUnitInfo InspectAccessUnit(VideoCodec codec,const VideoBytes& data) {
     AccessUnitInfo result{};
     const bool hevc=IsHevc(codec);
     unsigned sets=0;
@@ -58,21 +60,24 @@ inline AccessUnitInfo InspectAccessUnit(VideoCodec codec,const std::vector<uint8
     result.parameter_sets=sets==(hevc?7u:3u);
     return result;
 }
-inline bool RandomAccess(VideoCodec codec,const std::vector<uint8_t>& data) {
+inline bool RandomAccess(VideoCodec codec,const VideoBytes& data) {
     return InspectAccessUnit(codec,data).keyframe;
 }
-inline bool ParameterSets(VideoCodec codec,const std::vector<uint8_t>& data) {
+inline bool ParameterSets(VideoCodec codec,const VideoBytes& data) {
     return InspectAccessUnit(codec,data).parameter_sets;
 }
-inline bool AppendNal(std::vector<uint8_t>& out,const uint8_t* p,size_t n) {
+inline bool AppendNal(VideoBytes& out,const uint8_t* p,size_t n) {
     if(!p||!n||n>MaxAccessUnit-4||out.size()>MaxAccessUnit-4-n)return false;
-    out.insert(out.end(),{0,0,0,1});out.insert(out.end(),p,p+n);return true;
+    const auto* bytes=reinterpret_cast<const std::byte*>(p);
+    out.insert(out.end(),{std::byte{0},std::byte{0},std::byte{0},std::byte{1}});
+    out.insert(out.end(),bytes,bytes+n);return true;
 }
-inline bool NormalizeAnnexB(const uint8_t* p,size_t n,std::vector<uint8_t>& out) {
+inline bool NormalizeAnnexB(const uint8_t* p,size_t n,VideoBytes& out) {
     out.clear();
     if(!p||!n||n>MaxAccessUnit)return false;
     if(n>=3&&!p[0]&&!p[1]&&(p[2]==1||(n>=4&&!p[2]&&p[3]==1))){
-        out.assign(p,p+n);return true;
+        const auto* bytes=reinterpret_cast<const std::byte*>(p);
+        out.assign(bytes,bytes+n);return true;
     }
     size_t i=0;
     while(i<n){
@@ -86,7 +91,7 @@ inline bool NormalizeAnnexB(const uint8_t* p,size_t n,std::vector<uint8_t>& out)
 }
 // HEVCDecoderConfigurationRecord (hvcC) may be returned by an encoder MFT
 // instead of Annex-B. Parse only bounded arrays of complete parameter sets.
-inline bool ReadConfiguration(VideoCodec codec,const uint8_t* p,size_t n,std::vector<uint8_t>& out) {
+inline bool ReadConfiguration(VideoCodec codec,const uint8_t* p,size_t n,VideoBytes& out) {
     if(NormalizeAnnexB(p,n,out)&&ParameterSets(codec,out))return true;
     out.clear();
     if(!IsHevc(codec)||!p||n<23||p[0]!=1||(p[21]&3)!=3)return false;

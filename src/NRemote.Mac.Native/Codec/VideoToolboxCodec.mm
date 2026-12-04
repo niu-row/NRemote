@@ -19,7 +19,7 @@ bool hardware(VTSessionRef s,CFStringRef key){
     auto hr=VTSessionCopyProperty(s,key,kCFAllocatorDefault,&value);
     bool ok=hr==noErr&&value==kCFBooleanTrue;if(value)CFRelease(value);return ok;
 }
-void append(std::vector<uint8_t>& dst,const uint8_t* p,size_t size){
+void append(VideoBytes& dst,const uint8_t* p,size_t size){
     if(!AppendNal(dst,p,size))throw std::runtime_error("Video access unit too large");
 }
 CMVideoCodecType codec_type(VideoCodec codec){
@@ -132,13 +132,23 @@ void Encoder::Output(OSStatus status,VTEncodeInfoFlags flags,CMSampleBufferRef s
     if(!block)throw std::runtime_error("Missing encoded sample");
     size_t length=CMBlockBufferGetDataLength(block);
     if(!length||length>MaxAccessUnit)throw std::runtime_error("Invalid encoded sample size");
-    std::vector<uint8_t> avcc(length);
-    check(CMBlockBufferCopyDataBytes(block,0,length,avcc.data()),"Reading compressed access unit");
+    char* contiguous=nullptr;size_t contiguous_length=0;
+    const uint8_t* avcc=nullptr;
+    std::vector<uint8_t> copied;
+    if(CMBlockBufferGetDataPointer(block,0,&contiguous_length,nullptr,&contiguous)==noErr&&
+        contiguous&&contiguous_length>=length)avcc=reinterpret_cast<const uint8_t*>(contiguous);
+    else{
+        copied.resize(length);
+        check(CMBlockBufferCopyDataBytes(block,0,length,copied.data()),"Reading compressed access unit");
+        avcc=copied.data();
+    }
+    if(length>MaxAccessUnit-packet.annex_b.size())throw std::runtime_error("Video access unit too large");
+    packet.annex_b.reserve(packet.annex_b.size()+length);
     size_t pos=0;
     while(pos+4<=length){
         size_t n=(size_t(avcc[pos])<<24)|(size_t(avcc[pos+1])<<16)|(size_t(avcc[pos+2])<<8)|avcc[pos+3];
         pos+=4;if(!n||n>length-pos)throw std::runtime_error("Invalid AVCC NAL size");
-        append(packet.annex_b,avcc.data()+pos,n);pos+=n;
+        append(packet.annex_b,avcc+pos,n);pos+=n;
     }
     if(pos!=length)throw std::runtime_error("Incomplete NAL");
     const auto coded=InspectAccessUnit(settings_.codec,packet.annex_b);
@@ -189,10 +199,10 @@ void Decoder::Rebuild(){
         property(session_,kVTDecompressionPropertyKey_RealTime,kCFBooleanTrue);
     }
 }
-bool Decoder::Submit(const EncodedAccessUnit& packet){
+bool Decoder::Submit(EncodedAccessUnit& packet){
     if(error_||packet.annex_b.empty()||packet.annex_b.size()>MaxAccessUnit)return false;
     if((Is444(settings_.codec)||IsHdr(settings_.codec))&&!HevcSpsMatches(settings_,packet.annex_b,packet.keyframe)){error_=-4;return false;}
-    bool changed=false;size_t avcc_size=0;
+    bool changed=false;size_t avcc_size=0;bool direct=true;
     bool valid=true;
     VisitNals(packet.annex_b,[&](const uint8_t* data,size_t size){
         if(!valid)return;
@@ -205,24 +215,58 @@ bool Decoder::Submit(const EncodedAccessUnit& packet){
             if(v.size()!=size||!std::equal(v.begin(),v.end(),data)){v.assign(data,data+size);changed=true;}
         }
         if(size>MaxAccessUnit-4||avcc_size>MaxAccessUnit-4-size){valid=false;return;}
+        const auto offset=static_cast<size_t>(data-reinterpret_cast<const uint8_t*>(packet.annex_b.data()));
+        if(offset!=avcc_size+4)direct=false;
         avcc_size+=4+size;
     });
     if(!valid||sps_.empty()||pps_.empty()||!avcc_size||(IsHevc(settings_.codec)&&vps_.empty()))return false;
     try{
         if(!session_||changed)Rebuild();
         CMBlockBufferRef block=nullptr;
-        check(CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,nullptr,avcc_size,kCFAllocatorDefault,nullptr,0,avcc_size,
-            kCMBlockBufferAssureMemoryNowFlag,&block),"Allocating compressed sample");
-        struct BlockGuard{CMBlockBufferRef block;~BlockGuard(){CFRelease(block);}} guard{block};
-        char* base=nullptr;size_t contiguous=0;
-        check(CMBlockBufferGetDataPointer(block,0,&contiguous,nullptr,&base),"Accessing compressed sample");
-        if(!base||contiguous<avcc_size)throw std::runtime_error("Noncontiguous compressed buffer");
-        auto dst=reinterpret_cast<uint8_t*>(base);
-        VisitNals(packet.annex_b,[&](const uint8_t* data,size_t size){
-            const auto n=uint32_t(size);
-            dst[0]=uint8_t(n>>24);dst[1]=uint8_t(n>>16);dst[2]=uint8_t(n>>8);dst[3]=uint8_t(n);
-            std::memcpy(dst+4,data,size);dst+=4+size;
-        });
+        struct BlockGuard{CMBlockBufferRef& block;~BlockGuard(){if(block)CFRelease(block);}} guard{block};
+        // For a complete four-byte-prefix stream, CoreMedia retains the
+        // vector's allocation directly. Its custom release callback owns
+        // that allocation even if a downstream decoder retains the sample.
+        if(direct&&avcc_size==packet.annex_b.size()){
+            auto base=reinterpret_cast<uint8_t*>(packet.annex_b.data());
+            VisitNals(packet.annex_b,[&](const uint8_t* data,size_t size){
+                auto prefix=base+(data-base)-4;
+                const auto n=uint32_t(size);
+                prefix[0]=uint8_t(n>>24);prefix[1]=uint8_t(n>>16);prefix[2]=uint8_t(n>>8);prefix[3]=uint8_t(n);
+            });
+            struct Storage {
+                VideoBytes bytes;
+                std::atomic<unsigned> owners{2};
+                std::atomic<bool> core_released{false};
+                void Release(){if(owners.fetch_sub(1)==1)delete this;}
+                void ReleaseCore(){if(!core_released.exchange(true))Release();}
+            };
+            auto storage=new Storage{std::move(packet.annex_b)};
+            CMBlockBufferCustomBlockSource source{};
+            source.version=kCMBlockBufferCustomBlockSourceVersion;
+            source.refCon=storage;
+            source.FreeBlock=[](void* ref,void*,size_t){static_cast<Storage*>(ref)->ReleaseCore();};
+            auto hr=CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,storage->bytes.data(),avcc_size,
+                kCFAllocatorNull,&source,0,avcc_size,0,&block);
+            if(hr!=noErr){
+                if(block){CFRelease(block);block=nullptr;}
+                storage->ReleaseCore();
+            }
+            storage->Release();
+            check(hr,"Wrapping compressed sample");
+        }else{
+            check(CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault,nullptr,avcc_size,kCFAllocatorDefault,nullptr,0,avcc_size,
+                kCMBlockBufferAssureMemoryNowFlag,&block),"Allocating compressed sample");
+            char* base=nullptr;size_t contiguous=0;
+            check(CMBlockBufferGetDataPointer(block,0,&contiguous,nullptr,&base),"Accessing compressed sample");
+            if(!base||contiguous<avcc_size)throw std::runtime_error("Noncontiguous compressed buffer");
+            auto dst=reinterpret_cast<uint8_t*>(base);
+            VisitNals(packet.annex_b,[&](const uint8_t* data,size_t size){
+                const auto n=uint32_t(size);
+                dst[0]=uint8_t(n>>24);dst[1]=uint8_t(n>>16);dst[2]=uint8_t(n>>8);dst[3]=uint8_t(n);
+                std::memcpy(dst+4,data,size);dst+=4+size;
+            });
+        }
         CMSampleTimingInfo timing{CMTimeMake(1,settings_.fps),CMTimeMake(packet.pts_100ns,10000000),kCMTimeInvalid};
         size_t size=avcc_size;CMSampleBufferRef sample=nullptr;
         auto hr=CMSampleBufferCreateReady(kCFAllocatorDefault,block,format_,1,1,&timing,1,&size,&sample);

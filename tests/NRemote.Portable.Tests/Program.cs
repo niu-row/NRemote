@@ -21,6 +21,7 @@ if(args is ["--resident-authorization"])
     await ResidentAuthorizationVerification.RunAsync();return;
 }
 await ControlLifecycleVerification.RunAsync();
+await InputChannelVerification.RunAsync();
 await ResidentAuthorizationVerification.RunAsync();
 await DesktopLifecycleVerification.RunAsync();
 await ClipboardVerification.RunAsync();

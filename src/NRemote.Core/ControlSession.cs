@@ -15,11 +15,12 @@ public sealed class ControlSession : IAsyncDisposable
     private readonly SslStream _ssl;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly FileTransferClient? _files;
+    private readonly InputChannelClient? _input;
     private int _closed, _faulted;
     private readonly CancellationTokenSource _operationsStop = new();
     private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly string _encryption;
-    private bool _desktopActive, _inputGranted;
+    private bool _desktopActive;
     private DesktopStart? _approvedDesktop;
     private DesktopOffer? _activeOffer;
 
@@ -31,6 +32,10 @@ public sealed class ControlSession : IAsyncDisposable
         if (capabilities.FileSessionToken.Length == FileTransferProtocol.TokenBytes)
             _files = new FileTransferClient(identity, trust, peerId, peerName,
                 ((IPEndPoint)tcp.Client.LocalEndPoint!).Address, (IPEndPoint)tcp.Client.RemoteEndPoint!, capabilities.FileSessionToken);
+        if(capabilities.InputSessionToken.Length==InputChannelScope.TokenBytes)
+            _input=new InputChannelClient(identity,peerId,((IPEndPoint)tcp.Client.LocalEndPoint!).Address,
+                (IPEndPoint)tcp.Client.RemoteEndPoint!,capabilities.InputSessionToken,_operationsStop.Token,BreakTransport);
+        Capabilities.InputSessionToken=ByteString.Empty;
         // Do not expose or retain the capability in public UI-facing state.
         Capabilities.FileSessionToken = ByteString.Empty;
         ResumeToken = capabilities.ResumeToken;
@@ -68,7 +73,11 @@ public sealed class ControlSession : IAsyncDisposable
 
     private void BreakTransport()
     {
-        if (Interlocked.Exchange(ref _faulted, 1) == 0) _tcp.Dispose();
+        if (Interlocked.Exchange(ref _faulted, 1) == 0)
+        {
+            _input?.Abort();
+            _tcp.Dispose();
+        }
     }
 
     private async ValueTask<WireOperation?> EnterAsync(int seconds, CancellationToken ct, bool opportunistic = false)
@@ -149,6 +158,7 @@ public sealed class ControlSession : IAsyncDisposable
             throw new InvalidOperationException("Peer display does not advertise the requested video profile.");
         using var wire = (await EnterAsync(110, ct).ConfigureAwait(false))!;
         if (_desktopActive) throw new InvalidOperationException("A desktop session is already active.");
+        using var input=_input is null?null:await _input.EnterTransitionAsync(wire.Token).ConfigureAwait(false);
         await wire.WriteAsync(new Envelope { DesktopStart = request }).ConfigureAwait(false);
         var response = await wire.ReadAsync().ConfigureAwait(false);
         if (response.PayloadCase != Envelope.PayloadOneofCase.DesktopOffer)
@@ -158,8 +168,9 @@ public sealed class ControlSession : IAsyncDisposable
         DesktopProtocol.Validate(offer, request);
         if (offer.Generation != 1) throw new InvalidDataException("Unexpected first media generation.");
         await AnswerAsync(wire, offer, createAnswer).ConfigureAwait(false);
+        if(offer.InputGranted&&input is null)throw new InvalidDataException("Missing dedicated input channel.");
+        if(input is not null)await input.ActivateAsync(offer.InputGranted?offer.Generation:0,wire.Token).ConfigureAwait(false);
         _desktopActive = true;
-        _inputGranted = offer.InputGranted;
         _approvedDesktop = request.Clone();
         _activeOffer = offer.Clone();
         return wire.Complete(offer);
@@ -187,6 +198,7 @@ public sealed class ControlSession : IAsyncDisposable
             throw new InvalidOperationException("No active desktop to resize.");
         var resize = new DesktopResize { Mode = mode.Clone(), DpiPercent = dpi, Generation = _activeOffer.Generation, SystemScale = systemScale };
         var next = DesktopProtocol.ResizeRequest(_approvedDesktop, _activeOffer, resize);
+        using var input=_input is null?null:await _input.EnterTransitionAsync(wire.Token).ConfigureAwait(false);
         await wire.WriteAsync(new Envelope { DesktopResize = resize }).ConfigureAwait(false);
         var response = await wire.ReadAsync().ConfigureAwait(false);
         if (response.PayloadCase != Envelope.PayloadOneofCase.DesktopOffer)
@@ -195,22 +207,17 @@ public sealed class ControlSession : IAsyncDisposable
         if (!offer.Accepted) return wire.Complete(offer); // Preflight rejection preserves previous media.
         DesktopProtocol.ValidateResizeOffer(offer, next, _activeOffer);
         await AnswerAsync(wire, offer, createAnswer).ConfigureAwait(false);
+        if(offer.InputGranted&&input is null)throw new InvalidDataException("Missing dedicated input channel.");
+        if(input is not null)await input.ActivateAsync(offer.InputGranted?offer.Generation:0,wire.Token).ConfigureAwait(false);
         _activeOffer = offer.Clone();
-        _inputGranted = offer.InputGranted;
         return wire.Complete(offer);
     }
 
-    public async Task SendInputAsync(InputBatch batch, CancellationToken ct = default)
+    public Task SendInputAsync(InputBatch batch, CancellationToken ct = default)
     {
+        EnsureUsable();
         DesktopProtocol.Validate(batch);
-        using var wire = (await EnterAsync(5, ct).ConfigureAwait(false))!;
-        if (!_desktopActive || !_inputGranted) throw new InvalidOperationException("Remote input is not authorized.");
-        var outgoing = batch.Clone();
-        outgoing.Generation = _activeOffer?.Generation ?? throw new InvalidOperationException("No media generation.");
-        await wire.WriteAsync(new Envelope { InputBatch = outgoing }).ConfigureAwait(false);
-        if (!await wire.ReadDecisionAsync().ConfigureAwait(false))
-            throw new AuthenticationException("Remote input rejected.");
-        wire.Complete();
+        return (_input??throw new InvalidOperationException("Remote input is not authorized.")).SendAsync(batch,ct);
     }
 
     public async Task<CursorState?> ReadCursorAsync(ulong knownShape, CancellationToken ct = default)
@@ -246,11 +253,12 @@ public sealed class ControlSession : IAsyncDisposable
         if (Volatile.Read(ref _closed) != 0 || Volatile.Read(ref _faulted) != 0) return;
         using var wire = (await EnterAsync(25, ct).ConfigureAwait(false))!;
         if (!_desktopActive) return;
+        using var input=_input is null?null:await _input.EnterTransitionAsync(wire.Token).ConfigureAwait(false);
         await wire.WriteAsync(new Envelope { DesktopStop = new DesktopStop() }).ConfigureAwait(false);
         if (!await wire.ReadDecisionAsync().ConfigureAwait(false))
             throw new AuthenticationException("Desktop stop rejected.");
+        if(input is not null)await input.ActivateAsync(0,wire.Token).ConfigureAwait(false);
         _desktopActive = false;
-        _inputGranted = false;
         _approvedDesktop = null; _activeOffer = null;
         wire.Complete();
     }
@@ -291,6 +299,7 @@ public sealed class ControlSession : IAsyncDisposable
             finally
             {
                 BreakTransport();
+                var inputClose=_input?.CloseAsync()??Task.CompletedTask;
                 try
                 {
                     try { await _operationsStop.CancelAsync().ConfigureAwait(false); }
@@ -305,7 +314,11 @@ public sealed class ControlSession : IAsyncDisposable
                 finally
                 {
                     try { await files.ConfigureAwait(false); }
-                    finally { _operationsStop.Dispose(); }
+                    finally
+                    {
+                        try{await inputClose.ConfigureAwait(false);}
+                        finally{_operationsStop.Dispose();}
+                    }
                 }
             }
             _ended.TrySetResult();

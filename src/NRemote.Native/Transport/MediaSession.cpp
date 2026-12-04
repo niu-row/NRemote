@@ -112,7 +112,7 @@ void host_worker(NrMedia& session,std::wstring display,uint32_t fps,uint32_t bit
                 if(FAILED(hr)){finish(hr);return;}
                 encode_timing.Output(packet.pts_100ns,session.timing);
                 const auto sent=nr::MediaClock::now();
-                if(!session.peer->Send(packet))idr=true;
+                if(!session.peer->Send(std::move(packet)))idr=true;
                 session.timing.Observe(nr::MediaStage::Send,sent);
                 ++session.processed;
             }

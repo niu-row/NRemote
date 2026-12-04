@@ -14,6 +14,8 @@ private:
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11ComputeShader> luma_,chroma_;
+    ComPtr<ID3D11Texture2D> source_;
+    ComPtr<ID3D11ShaderResourceView> source_view_;
     HRESULT Allocate(ComPtr<ID3D11Texture2D>& texture,ComPtr<ID3D11UnorderedAccessView>& first,
         ComPtr<ID3D11UnorderedAccessView>& second);
 };

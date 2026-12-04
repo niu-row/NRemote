@@ -32,6 +32,8 @@ internal sealed class RemoteViewer : IDisposable
     private readonly SemaphoreSlim _wake=new(0,1);
     private ulong _cursorShape;
     private long _lastCursor;
+    private Task<CursorState?>? _cursorTask;
+    private Task? _clipboardTask;
     private List<UiEvent> _events=new(256),_draining=new(256);
     private readonly record struct UiEvent(int Kind,int X,int Y,uint Code,int Value,MediaViewport Raster=default);
     private nint _view;
@@ -82,10 +84,6 @@ internal sealed class RemoteViewer : IDisposable
             (_events,_draining)=(_draining,_events);
             return _draining;
         }
-    }
-    private bool InputPending()
-    {
-        lock(_eventGate)return _events.Count!=0;
     }
     private DisplayIntent BuildIntent()
     {
@@ -166,16 +164,27 @@ internal sealed class RemoteViewer : IDisposable
                 if(audioReady!=_audioReady){_audioReady=audioReady;MacUi.VideoAudio(_view,audioReady?1u:0u,_muted?1u:0u);}
                 bool scaleReady=stats.Open&&stats.Processed>0&&_offer.ScaleGranted;
                 if(scaleReady!=_scaleReady){_scaleReady=scaleReady;MacUi.VideoScale(_view,_offer,scaleReady);}
-                var cursorAge=_lastCursor==0?TimeSpan.MaxValue:Stopwatch.GetElapsedTime(_lastCursor);
-                if(_offer.SeparateCursor&&_inputReady&&cursorAge>=TimeSpan.FromMilliseconds(40)&&
-                    (!InputPending()||cursorAge>=TimeSpan.FromMilliseconds(120)))
+                // Control RPCs run independently of the input loop. Only
+                // harvest completed work here; never wait for cursor/clipboard
+                // traffic before sending the next keyboard or mouse batch.
+                if(_cursorTask is {IsCompleted:true} cursorTask)
                 {
-                    _lastCursor=Stopwatch.GetTimestamp();
-                    var cursor=await _session.ReadCursorAsync(_cursorShape,ct);
-                    if(cursor is not null)
+                    _cursorTask=null;
+                    var cursor=await cursorTask;
+                    if(cursor is not null&&cursor.Generation==_offer.Generation)
                     {
                         MacUi.VideoCursor(_view,cursor,true);_cursorShape=cursor.Shape;
                     }
+                }
+                if(_clipboardTask is {IsCompleted:true} clipboardTask)
+                {
+                    _clipboardTask=null;await clipboardTask;
+                }
+                var cursorAge=_lastCursor==0?TimeSpan.MaxValue:Stopwatch.GetElapsedTime(_lastCursor);
+                if(_cursorTask is null&&_offer.SeparateCursor&&_inputReady&&cursorAge>=TimeSpan.FromMilliseconds(40))
+                {
+                    _lastCursor=Stopwatch.GetTimestamp();
+                    _cursorTask=_session.ReadCursorAsync(_cursorShape);
                 }
                 if(_followPending&&!_manualScale&&_offer.DynamicFollow&&stats.Open&&stats.Processed>0&&
                     Stopwatch.GetElapsedTime(_lastLayout)>TimeSpan.FromMilliseconds(850)&&
@@ -212,6 +221,11 @@ internal sealed class RemoteViewer : IDisposable
         {
             _inputReady=false;
             if(_view!=0){MacUi.VideoCursor(_view,null,false);MacUi.VideoInput(_view,0);MacUi.VideoClipboard(_view,0);MacUi.VideoAudio(_view,0,0);}
+            // Join the bounded control RPCs before destroying their owner.
+            // Closing only the viewer must not cancel a partial TLS message.
+            try{if(_cursorTask is not null)await _cursorTask;}catch{}
+            try{if(_clipboardTask is not null)await _clipboardTask;}catch{}
+            _cursorTask=null;_clipboardTask=null;
             try{await _session.StopDesktopAsync();}catch(Exception){}
             _media?.Dispose();_media=null;
             if(_view!=0){MacUi.CloseVideo(_view);_view=0;}
@@ -251,7 +265,7 @@ internal sealed class RemoteViewer : IDisposable
             if(e.Kind==11)
             {
                 if(batch.Events.Count>0){await SendInputAsync(batch,ct);batch=new();}
-                if(_clipboardReady)await TransferClipboardAsync(e.Value!=0,ct);
+                if(_clipboardReady&&_clipboardTask is null)_clipboardTask=TransferClipboardAsync(e.Value!=0,CancellationToken.None);
                 continue;
             }
             if(e.Kind==7){_dirty=true;_followPending=true;_lastLayout=Stopwatch.GetTimestamp();continue;}
@@ -342,13 +356,15 @@ internal sealed class RemoteViewer : IDisposable
             var release=new InputBatch();release.Events.Add(new InputEvent{Kind=InputKind.InputReleaseAll});
             await _session.SendInputAsync(release,ct);
         }
+        if(_cursorTask is { } cursorTask){_cursorTask=null;await cursorTask;}
+        if(_clipboardTask is { } clipboardTask){_clipboardTask=null;await clipboardTask;}
         MacUi.VideoStatus(_view,manual?"正在调整被控系统缩放...":$"正在跟随 {intent.Mode.Width}×{intent.Mode.Height}...");
         var resized=await _session.ResizeDesktopAsync(intent.Mode,intent.DpiPercent,(offer,local,remote,token)=>
         {
             _media?.Dispose();_media=null;
             return Task.FromResult(CreateAnswer(offer,local,remote,token));
         },ct,systemScale:manual);
-        if(!resized.Accepted){_notice=" · 显示调整被拒绝："+resized.Reason;_dirty=true;_followPending=true;return;}
+        if(!resized.Accepted){_cursorShape=0;_lastCursor=0;_notice=" · 显示调整被拒绝："+resized.Reason;_dirty=true;_followPending=true;return;}
         if(manual)
         {
             if(resized.Display.ScaleUsesModes)_manualScale=true;

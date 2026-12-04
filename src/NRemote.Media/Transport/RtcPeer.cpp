@@ -265,7 +265,7 @@ bool RtcPeer::ReceiveAudio(AudioPacket& packet){
     packet=std::move(audio_queue_.front());audio_queue_.pop_front();return true;
 }
 
-bool RtcPeer::Send(const EncodedAccessUnit& packet) {
+bool RtcPeer::Send(EncodedAccessUnit&& packet) {
     if(!sender_ || !IsOpen())return false;
     if(packet.annex_b.empty() || packet.annex_b.size()>MaxFrame) {
         ++drops_;keyframe_requested_.store(true);return false;
@@ -273,8 +273,9 @@ bool RtcPeer::Send(const EncodedAccessUnit& packet) {
     auto track=Track();
     rtc::FrameInfo info(std::chrono::duration<double>(static_cast<double>(packet.pts_100ns)/10000000.0));
     info.isKeyFrame=packet.keyframe;
-    track->sendFrame(reinterpret_cast<const rtc::byte*>(packet.annex_b.data()),packet.annex_b.size(),info);
-    ++frames_;bytes_+=packet.annex_b.size();
+    const auto size=packet.annex_b.size();
+    track->sendFrame(std::move(packet.annex_b),info);
+    ++frames_;bytes_+=size;
     return true;
 }
 
@@ -282,8 +283,8 @@ void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
     if(closed_ || sender_ || info.payloadType!=Payload || data.empty() || data.size()>MaxFrame) { ++drops_;return; }
     EncodedAccessUnit packet;
     packet.received_at=std::chrono::steady_clock::now();
-    packet.annex_b.resize(data.size());
-    std::memcpy(packet.annex_b.data(),data.data(),data.size());
+    const auto size=data.size();
+    packet.annex_b=std::move(data);
     const auto coded=InspectAccessUnit(codec_,packet.annex_b);
     packet.keyframe=coded.keyframe;
     bool request=false;
@@ -291,7 +292,7 @@ void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
         std::lock_guard lock(mutex_);
         if(closed_)return;
         packet.pts_100ns=timeline_.To100ns(info.timestamp);
-        if(frames_queue_.size()>=MaxQueueFrames || queued_bytes_+data.size()>MaxQueueBytes ||
+        if(frames_queue_.size()>=MaxQueueFrames || queued_bytes_+size>MaxQueueBytes ||
             (!frames_queue_.empty()&&std::chrono::steady_clock::now()-frames_queue_.front().received_at>MaxQueueAge)) {
             drops_+=frames_queue_.size();frames_queue_.clear();queued_bytes_=0;waiting_for_idr_=true;
             request=true;
@@ -300,9 +301,9 @@ void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
             ++drops_;request=true;
         } else {
             waiting_for_idr_=false;
-            queued_bytes_+=data.size();
+            queued_bytes_+=size;
             frames_queue_.push_back(std::move(packet));
-            ++frames_;bytes_+=data.size();
+            ++frames_;bytes_+=size;
         }
     }
     cv_.notify_all();

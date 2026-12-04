@@ -40,13 +40,13 @@ int main(){
     if(!pacer.Ready(start+120ms))return 6;
     pacer.Submitted(start+120ms);
     if(pacer.Ready(start+125ms))return 7;
-    std::vector<uint8_t> mixed={0,0,0,1,0x67,0x11,0,0,3,1,0,0,1,0x68,0x22,0,0,0,1,0x65,0x33};
+    nr::VideoBytes mixed={std::byte{0},std::byte{0},std::byte{0},std::byte{1},std::byte{0x67},std::byte{0x11},std::byte{0},std::byte{0},std::byte{3},std::byte{1},std::byte{0},std::byte{0},std::byte{1},std::byte{0x68},std::byte{0x22},std::byte{0},std::byte{0},std::byte{0},std::byte{1},std::byte{0x65},std::byte{0x33}};
     auto h264=nr::InspectAccessUnit(nr::VideoCodec::H264Main,mixed);
     if(!h264.keyframe||!h264.parameter_sets||!h264.picture)return 8;
     unsigned visited=0;
     nr::VisitNals(mixed,[&](const uint8_t*,size_t n){if(n)++visited;});
     if(visited!=3)return 9;
-    std::vector<uint8_t> hevc={0,0,1,64,1,0,0,0,1,66,1,0,0,1,68,1,0,0,1,38,1};
+    nr::VideoBytes hevc={std::byte{0},std::byte{0},std::byte{1},std::byte{64},std::byte{1},std::byte{0},std::byte{0},std::byte{0},std::byte{1},std::byte{66},std::byte{1},std::byte{0},std::byte{0},std::byte{1},std::byte{68},std::byte{1},std::byte{0},std::byte{0},std::byte{1},std::byte{38},std::byte{1}};
     auto h265=nr::InspectAccessUnit(nr::VideoCodec::HevcMain,hevc);
     if(!h265.keyframe||!h265.parameter_sets||!h265.picture)return 10;
     nr::EncoderWindow window;

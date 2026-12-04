@@ -291,7 +291,7 @@ HRESULT VideoEncoder::UpdateSequenceHeader() {
     NR_TRY(transform_->GetOutputCurrentType(output_id_, &type));
     UINT32 size=0;
     if (FAILED(type->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &size)) || !size || size>65536) return S_FALSE;
-    std::vector<uint8_t> raw(size), parsed;
+    std::vector<uint8_t> raw(size);VideoBytes parsed;
     NR_TRY(type->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, raw.data(), size, nullptr));
     if (ReadConfiguration(settings_.codec,raw.data(),raw.size(),parsed))
         sequence_header_ = std::move(parsed);
@@ -351,7 +351,7 @@ HRESULT VideoEncoder::ReadOutput(EncodedAccessUnit& packet) {
     // MFTs that emit a configuration-only sample before the first keyframe.
     const bool hevc=IsHevc(settings_.codec);
     if(coded.parameter_sets){
-        std::vector<uint8_t> headers;
+        VideoBytes headers;
         VisitNals(packet.annex_b,[&](const uint8_t* p,size_t n){
             int type=NalType(settings_.codec,p,n);
             if(hevc?(type>=32&&type<=34):(type==7||type==8))AppendNal(headers,p,n);

@@ -37,7 +37,7 @@ public:
     bool SendAudio(const uint8_t* data,size_t size,uint64_t samples);
     bool ReceiveAudio(AudioPacket& packet);
     uint64_t AudioDrops()const noexcept{return audio_drops_.load();}
-    bool Send(const EncodedAccessUnit& packet);
+    bool Send(EncodedAccessUnit&& packet);
     bool Receive(EncodedAccessUnit& packet, std::chrono::milliseconds timeout);
     bool TakeKeyframeRequest() noexcept { return keyframe_requested_.exchange(false); }
     void RequestKeyframe();

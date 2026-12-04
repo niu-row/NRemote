@@ -8,7 +8,7 @@ public static class LanNetwork
 {
     public const int DiscoveryPort = 51190;
     public const int ControlPort = 51191;
-    public const uint ProtocolVersion = 8;
+    public const uint ProtocolVersion = 9;
 
     public static IEnumerable<(IPAddress Address, IPAddress Mask)> Interfaces()
     {
