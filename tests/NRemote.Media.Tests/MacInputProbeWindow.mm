@@ -253,7 +253,10 @@ extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_fullscreen
         BOOL full=(v->window.styleMask&NSWindowStyleMaskFullScreen)!=0;
         if(action<0){
             NSButton* button=[v->delegate valueForKey:@"full"];
-            const auto flags=NSApp.currentSystemPresentationOptions;
+            // AppKit's application request includes the native fullscreen
+            // flags. On macOS 15 the effective system flags can omit the
+            // two hide bits even while the application requests them.
+            const auto flags=NSApp.presentationOptions;
             const bool hidden=(flags&NSApplicationPresentationHideMenuBar)&&(flags&NSApplicationPresentationHideDock)&&
                 !(flags&(NSApplicationPresentationAutoHideMenuBar|NSApplicationPresentationAutoHideDock));
             result=full&&[button.title isEqualToString:@"退出全屏"]&&hidden?1:!full&&[button.title isEqualToString:@"全屏"]?0:2;
@@ -337,14 +340,79 @@ static int moves=0,releases=0;
 static void viewer_event(int32_t kind,int32_t,int32_t,uint32_t,int32_t,const NrMacViewport*){
     if(kind==1)++moves;if(kind==5)++releases;
 }
-int main(){
+static int verifyLiveFullscreen(NrMacVideoView* v){
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp finishLaunching];
+    [v->window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    auto wait=[&](auto predicate){
+        const auto deadline=[NSDate dateWithTimeIntervalSinceNow:8];
+        while(!predicate()&&deadline.timeIntervalSinceNow>0){
+            auto event=[NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:0.025]
+                inMode:NSDefaultRunLoopMode dequeue:YES];
+            if(event)[NSApp sendEvent:event];
+            [NSApp updateWindows];
+        }
+        return predicate();
+    };
+    if(!wait([&]{return NSApp.active&&v->window.keyWindow;}))return -15;
+    const auto before=NSApp.presentationOptions;
+    const auto beforeSystem=NSApp.currentSystemPresentationOptions;
+    [v->window toggleFullScreen:nil];
+    bool entered=wait([&]{return nr_probe_viewer_fullscreen(v,-1)==1;});
+    int result=entered?0:-16;
+    if(!entered){
+        NSButton* full=[v->delegate valueForKey:@"full"];
+        fprintf(stderr,"Live fullscreen transition: style=%d, active=%d, key=%d, options=0x%lx, title=%s\n",
+            !!(v->window.styleMask&NSWindowStyleMaskFullScreen),NSApp.active,v->window.keyWindow,
+            (unsigned long)NSApp.currentSystemPresentationOptions,full.title.UTF8String);
+        fprintf(stderr,"Requested presentation options: 0x%lx; owned=%d\n",(unsigned long)NSApp.presentationOptions,
+            [[v->delegate valueForKey:@"presentationOwned"] boolValue]);
+    }
+    if(entered){
+        const auto flags=NSApp.currentSystemPresentationOptions;
+        printf("Native fullscreen: requested=0x%lx, system-reported=0x%lx\n",
+            (unsigned long)NSApp.presentationOptions,(unsigned long)flags);
+        NSView* content=v->window.contentView;
+        NSButton* capsule=[v->delegate valueForKey:@"capsule"];
+        NSView* bar=[v->delegate valueForKey:@"toolbarBar"];
+        uint32_t w=v->width,h=v->height;
+        [capsule performClick:nil];[content layoutSubtreeIfNeeded];
+        if(bar.hidden||!NSContainsRect(content.bounds,bar.frame)||!NSEqualRects(v->surface.frame,content.bounds)||w!=v->width||h!=v->height)result=-17;
+        [capsule performClick:nil];
+        if(!bar.hidden)result=-18;
+    }
+    if(v->window.styleMask&NSWindowStyleMaskFullScreen){
+        [v->window toggleFullScreen:nil];
+        if(!wait([&]{return nr_probe_viewer_fullscreen(v,-1)==0&&
+            NSApp.presentationOptions==before&&NSApp.currentSystemPresentationOptions==beforeSystem;}))result=-19;
+    }
+    if(!result)puts("PASS actual native fullscreen requests hidden menu bar and Dock, overlays the capsule panel, and restores presentation options.");
+    return result;
+}
+int main(int argc,char** argv){
     @autoreleasepool{
+        bool live=argc==2&&std::strcmp(argv[1],"--live")==0;
+        if(argc!=1&&!live)return 2;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         // Hidden, never orders front, activates, captures a screen, or
         // posts an input event to the user's running remote application.
         auto v=nr_create_video_view("NRemote fullscreen layout verification",viewer_event);
         if(!v){fprintf(stderr,"Cannot create viewer\n");return 1;}
+        // Exercise the real controls in their enabled state, including
+        // longer labels produced by the system-scale and custom zoom menus.
+        NSPopUpButton* scale=[v->delegate valueForKey:@"systemScaleMenu"];
+        [scale addItemsWithTitles:@[@"系统比例（保持分辨率）",@"150% · 1920 × 1200",@"手动比例不影响分辨率跟随"]];
+        scale.enabled=YES;
+        NSButton* audio=[v->delegate valueForKey:@"audioMute"];
+        audio.enabled=YES;audio.title=@"取消静音";
+        NSButton* control=[v->delegate valueForKey:@"control"];
+        control.enabled=YES;control.state=NSControlStateValueOn;
+        NSPopUpButton* clipboard=[v->delegate valueForKey:@"clipboardMenu"];
+        clipboard.enabled=YES;
+        NSView* zoom=[v->delegate valueForKey:@"zoomGroup"];
+        zoom.hidden=NO;
         int result=nr_probe_viewer_layout(v);
         if(!result){
             [v->delegate setImmersiveLayout:YES];
@@ -370,6 +438,11 @@ int main(){
             [v->surface mouseMoved:event(NSMakePoint(NSMidX(bar.frame),NSMidY(bar.frame)))];
             if(moves!=1||releases==0)result=-14;
             [v->delegate closeImmersivePanel:NO];
+        }
+        if(!result&&live){
+            v->input=false;
+            [v->delegate setImmersiveLayout:NO];
+            result=verifyLiveFullscreen(v);
         }
         nr_mac_ui_video_close(v);
         if(result){fprintf(stderr,"Fullscreen probe failed: %d\n",result);return 1;}

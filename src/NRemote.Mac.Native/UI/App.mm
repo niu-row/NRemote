@@ -992,6 +992,9 @@ static NRFilePanel* filePanel(int32_t role){
 @property(nonatomic,strong) id panelMonitor;
 @property(nonatomic) CGFloat capsulePosition;
 @property(nonatomic) BOOL immersive;
+@property(nonatomic) BOOL presentationOwned;
+@property(nonatomic) BOOL fullscreenTransition;
+-(void)releaseFullscreenPresentation;
 -(void)closeImmersivePanel:(BOOL)restoreFocus;
 -(void)layoutImmersiveChrome;
 @end
@@ -1000,6 +1003,22 @@ static NRFilePanel* filePanel(int32_t role){
     // Native fullscreen Space. Hide, rather than auto-hide: reaching any
     // screen edge must remain a remote operation. No kiosk restrictions.
     return NSApplicationPresentationFullScreen|NSApplicationPresentationHideMenuBar|NSApplicationPresentationHideDock;
+}
+-(void)applyFullscreenPresentation{
+    if(!_owner||!_immersive||_fullscreenTransition||!NSApp.active||!_owner->window.keyWindow||
+        !(_owner->window.styleMask&NSWindowStyleMaskFullScreen))return;
+    // AppKit can finish the Space transition with only FullScreen active.
+    // Explicitly apply the policy to this application after the transition.
+    const auto desired=NSApplicationPresentationHideMenuBar|NSApplicationPresentationHideDock;
+    NSApp.presentationOptions=desired;
+    _presentationOwned=YES;
+}
+-(void)releaseFullscreenPresentation{
+    if(!_presentationOwned)return;
+    _presentationOwned=NO;
+    // AppKit owns the native fullscreen state. Release only the
+    // application-scoped presentation request, even during transitions.
+    NSApp.presentationOptions=NSApplicationPresentationDefault;
 }
 -(void)layoutImmersiveChrome{
     if(!_owner||!_immersive)return;
@@ -1112,8 +1131,13 @@ static NRFilePanel* filePanel(int32_t role){
     if(_owner->window.keyWindow)[_owner->window makeFirstResponder:_surface];
 }
 -(BOOL)windowShouldClose:(NSWindow*)sender{if(_owner)_owner->callback(6,0,0,0,0,nullptr);return NO;}
--(void)windowDidResignKey:(NSNotification*)n{[self closeImmersivePanel:NO];[_surface releaseInput];}
--(void)windowDidBecomeKey:(NSNotification*)n{if(_immersive&&_toolbarBar.hidden&&_owner)[_owner->window makeFirstResponder:_surface];}
+-(void)windowDidResignKey:(NSNotification*)n{
+    [self releaseFullscreenPresentation];[self closeImmersivePanel:NO];[_surface releaseInput];
+}
+-(void)windowDidBecomeKey:(NSNotification*)n{
+    if(_immersive&&_toolbarBar.hidden&&_owner)[_owner->window makeFirstResponder:_surface];
+    [self applyFullscreenPresentation];
+}
 -(void)windowDidResize:(NSNotification*)n{[self layoutImmersiveChrome];}
 -(void)windowDidMove:(NSNotification*)n{if(_owner)_owner->callback(7,0,0,0,0,nullptr);}
 -(void)windowDidChangeScreen:(NSNotification*)n{if(_owner){[self layoutImmersiveChrome];_owner->hdrAvailable=hdr_screen(_owner->window.screen);_owner->callback(7,0,0,0,0,nullptr);}}
@@ -1129,12 +1153,23 @@ static NRFilePanel* filePanel(int32_t role){
     _zoomValue.stringValue=[NSString stringWithFormat:@"%d%%",_zoom.intValue];
     if(_owner){[_surface releaseInput];_owner->presentation->Invalidate();_owner->callback(9,0,0,0,_zoom.intValue,nullptr);}
 }
--(void)windowWillEnterFullScreen:(NSNotification*)n{[self setImmersiveLayout:YES];}
--(void)windowDidEnterFullScreen:(NSNotification*)n{_full.title=@"退出全屏";[self setImmersiveLayout:YES];[self layoutImmersiveChrome];}
--(void)windowWillExitFullScreen:(NSNotification*)n{[self setImmersiveLayout:NO];}
--(void)windowDidExitFullScreen:(NSNotification*)n{_full.title=@"全屏";[self setImmersiveLayout:NO];}
--(void)windowDidFailToEnterFullScreen:(NSWindow*)window{_full.title=@"全屏";[self setImmersiveLayout:NO];}
--(void)windowDidFailToExitFullScreen:(NSWindow*)window{_full.title=@"退出全屏";[self setImmersiveLayout:YES];[self layoutImmersiveChrome];}
+-(void)windowWillEnterFullScreen:(NSNotification*)n{_fullscreenTransition=YES;[self setImmersiveLayout:YES];}
+-(void)windowDidEnterFullScreen:(NSNotification*)n{
+    _fullscreenTransition=NO;_full.title=@"退出全屏";[self setImmersiveLayout:YES];[self layoutImmersiveChrome];
+    [self applyFullscreenPresentation];
+}
+-(void)windowWillExitFullScreen:(NSNotification*)n{
+    _fullscreenTransition=YES;[self releaseFullscreenPresentation];[self setImmersiveLayout:NO];
+}
+-(void)windowDidExitFullScreen:(NSNotification*)n{
+    _fullscreenTransition=NO;[self releaseFullscreenPresentation];_full.title=@"全屏";[self setImmersiveLayout:NO];
+}
+-(void)windowDidFailToEnterFullScreen:(NSWindow*)window{
+    _fullscreenTransition=NO;[self releaseFullscreenPresentation];_full.title=@"全屏";[self setImmersiveLayout:NO];
+}
+-(void)windowDidFailToExitFullScreen:(NSWindow*)window{
+    _fullscreenTransition=NO;_full.title=@"退出全屏";[self setImmersiveLayout:YES];[self layoutImmersiveChrome];[self applyFullscreenPresentation];
+}
 -(void)panChanged:(NSButton*)sender{[_surface releaseInput];_surface.pan=sender.state==NSControlStateValueOn;}
 -(void)controlChanged:(NSButton*)sender{if(_owner){_controlPreference=sender.state==NSControlStateValueOn;if(!_controlPreference)[_surface releaseInput];_owner->input=_controlPreference;[_surface refreshPointer];}}
 -(void)systemScaleAction:(NSMenuItem*)sender {
@@ -1488,7 +1523,7 @@ void nr_mac_ui_video_close(NrMacVideoView* v){if(!v)return;main_sync(^{
     v->visible=false;v->input=false;v->presentation->Invalidate();
     if(mainController.activeVideoLayer==v->layer)mainController.activeVideoLayer=nil;
     [(NRSurface*)v->surface releaseInput];
-    auto delegate=(NRVideoDelegate*)v->delegate;[delegate closeImmersivePanel:NO];
+    auto delegate=(NRVideoDelegate*)v->delegate;[delegate releaseFullscreenPresentation];[delegate closeImmersivePanel:NO];
     ((NRSurface*)v->surface).owner=nullptr;delegate.owner=nullptr;
     v->window.delegate=nil;[v->window close];delete v;
 });}
