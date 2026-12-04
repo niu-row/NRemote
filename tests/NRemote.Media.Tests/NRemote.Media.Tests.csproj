@@ -16,13 +16,11 @@
     <None Include="../../artifacts/native/$(Configuration)/NRemote.Native.dll" CopyToOutputDirectory="PreserveNewest" Link="NRemote.Native.dll" />
     <None Include="../../artifacts/native/$(Configuration)/avcodec-62.dll" Link="avcodec-62.dll" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../artifacts/native/$(Configuration)/avutil-60.dll" Link="avutil-60.dll" CopyToOutputDirectory="PreserveNewest" />
-    <None Include="../../artifacts/native/$(Configuration)/datachannel.dll" CopyToOutputDirectory="PreserveNewest" Link="datachannel.dll" />
   </ItemGroup>
   <ItemGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
     <ProjectReference Include="../../src/NRemote.Mac/NRemote.Mac.csproj" />
     <Compile Include="../../src/NRemote.Mac.App/MacUi.cs" Link="MacUi.cs" />
     <None Include="../../artifacts/native/$(Configuration)/libNRemote.Mac.*.dylib" CopyToOutputDirectory="PreserveNewest" Link="%(Filename)%(Extension)" />
-    <None Include="../../artifacts/native/$(Configuration)/libdatachannel*.dylib" CopyToOutputDirectory="PreserveNewest" Link="%(Filename)%(Extension)" />
   </ItemGroup>
   <Target Name="BuildMacInputProbe" AfterTargets="Build" Condition="$([MSBuild]::IsOSPlatform('OSX'))"
       Inputs="$(MSBuildProjectDirectory)/MacInputProbeWindow.mm"

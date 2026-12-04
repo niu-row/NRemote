@@ -129,7 +129,7 @@ internal sealed class InputChannelScope : IAsyncDisposable
                         // No second attachment with this token. A broken lane
                         // releases the lease's input immediately; the parent
                         // detects failure at its next request and tears down.
-                        if(!_closed&&!_stop.IsCancellationRequested)
+                        if(!_closed)
                         {
                             _failed=true;
                             if(_desktop is { } desktop)

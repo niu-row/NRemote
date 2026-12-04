@@ -21,7 +21,9 @@ add_library(MbedTLS::MbedTLS ALIAS mbedtls)
 file(WRITE "${CMAKE_FIND_PACKAGE_REDIRECTS_DIR}/mbedtls-config.cmake"
   "set(MbedTLS_FOUND TRUE)\nset(MBEDTLS_FOUND TRUE)\nset(MbedTLS_VERSION 3.6.8)\nset(MBEDTLS_INCLUDE_DIRS \"${NR_DEPS}/mbedtls/include\")\nset(MBEDTLS_LIBRARIES mbedtls mbedx509 mbedcrypto)\n")
 
-set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+# Keep media bytes in a single native module; do not export C++ STL
+# containers across a shared-library ABI.
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_DEPS_LIBS OFF CACHE BOOL "" FORCE)
 set(USE_MBEDTLS ON CACHE BOOL "" FORCE)
 set(USE_GNUTLS OFF CACHE BOOL "" FORCE)
@@ -37,9 +39,7 @@ set(NO_MEDIA OFF CACHE BOOL "" FORCE)
 set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
 set(NO_TESTS ON CACHE BOOL "" FORCE)
 add_subdirectory("${NR_DEPS}/libdatachannel" "${CMAKE_BINARY_DIR}/deps/libdatachannel" EXCLUDE_FROM_ALL)
-set_target_properties(datachannel PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/artifacts/native/$<CONFIG>"
-  LIBRARY_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/artifacts/native/$<CONFIG>")
+set_target_properties(datachannel PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # Opus is private to the media engine; statically link the pinned source.
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)

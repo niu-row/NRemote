@@ -4,6 +4,5 @@
   <ItemGroup>
     <None Include="../../artifacts/native/$(Configuration)/libNRemote.Mac.Platform.dylib" Link="libNRemote.Mac.Platform.dylib" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" Condition="Exists('../../artifacts/native/$(Configuration)/libNRemote.Mac.Platform.dylib')" />
     <None Include="../../artifacts/native/$(Configuration)/libNRemote.Mac.Media.dylib" Link="libNRemote.Mac.Media.dylib" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" Condition="Exists('../../artifacts/native/$(Configuration)/libNRemote.Mac.Media.dylib')" />
-    <None Include="../../artifacts/native/$(Configuration)/libdatachannel*.dylib" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>
 </Project>

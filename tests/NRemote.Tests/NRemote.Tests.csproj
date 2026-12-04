@@ -8,7 +8,6 @@
   <ItemGroup>
     <None Include="../../artifacts/native/$(Configuration)/avcodec-62.dll" Link="avcodec-62.dll" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../artifacts/native/$(Configuration)/avutil-60.dll" Link="avutil-60.dll" CopyToOutputDirectory="PreserveNewest" />
-    <None Include="../../artifacts/native/$(Configuration)/datachannel.dll" Link="datachannel.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../artifacts/native/$(Configuration)/datachannel.dll')" />
     <None Include="../../artifacts/native/$(Configuration)/NRemote.Native.dll" Link="NRemote.Native.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../artifacts/native/$(Configuration)/NRemote.Native.dll')" />
     <ProjectReference Include="../../src/NRemote.DisplayGuard/NRemote.DisplayGuard.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>

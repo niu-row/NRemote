@@ -23,7 +23,7 @@ target_link_libraries(NRemote.Mac.Media PRIVATE NRemote.Mac.Platform datachannel
   "-framework AppKit" "-framework ScreenCaptureKit" "-framework CoreVideo"
   "-framework CoreMedia" "-framework AudioToolbox" "-framework CoreAudio" "-framework VideoToolbox" "-framework CoreImage"
   "-framework QuartzCore" "-framework Metal")
-foreach(target NRemote.Mac.Platform NRemote.Mac.Media datachannel)
+foreach(target NRemote.Mac.Platform NRemote.Mac.Media)
   set_target_properties(${target} PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/artifacts/native/$<CONFIG>"
     BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "@loader_path" INSTALL_NAME_DIR "@rpath")
