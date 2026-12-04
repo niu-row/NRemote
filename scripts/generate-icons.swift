@@ -19,7 +19,7 @@ func color(_ hex: UInt32) -> CGColor {
             green: CGFloat((hex >> 8) & 255) / 255,
             blue: CGFloat(hex & 255) / 255, alpha: 1)
 }
-func render(_ size: Int, _ variant: Variant) -> Data {
+func render(_ size: Int, _ variant: Variant) -> CGImage {
     let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8,
                         bytesPerRow: size * 4, space: space,
                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -63,9 +63,13 @@ func render(_ size: Int, _ variant: Variant) -> Data {
     ctx.addLine(to: CGPoint(x: 47, y: 19))
     ctx.strokePath()
 
+    return ctx.makeImage()!
+}
+
+func png(_ image: CGImage) -> Data {
     let data = NSMutableData()
     let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)!
-    CGImageDestinationAddImage(destination, ctx.makeImage()!, nil)
+    CGImageDestinationAddImage(destination, image, nil)
     precondition(CGImageDestinationFinalize(destination))
     return data as Data
 }
@@ -77,10 +81,47 @@ extension Data {
         little16(UInt16(truncatingIfNeeded: value)); little16(UInt16(value >> 16))
     }
 }
-// Modern Windows ICO supports PNG-compressed, full-alpha frames. Include
-// every usual small-icon DPI size instead of scaling a 256px image.
+// Native 32-bit DIB frames for small icons support both the shell and
+// GDI's traditional icon loader. A transparent AND mask accompanies the
+// straight-alpha BGRA pixels. Keep PNG compression for large artwork.
+func dib(_ image: CGImage) -> Data {
+    let size = image.width
+    let stride = size * 4
+    let maskStride = (size + 31) / 32 * 4
+    let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8,
+                        bytesPerRow: stride, space: space,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue |
+                                    CGBitmapInfo.byteOrder32Little.rawValue)!
+    ctx.setBlendMode(.copy)
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
+    let pixels = ctx.data!.assumingMemoryBound(to: UInt8.self)
+    var result = Data()
+    result.little32(40)
+    result.little32(UInt32(size)); result.little32(UInt32(size * 2))
+    result.little16(1); result.little16(32)
+    result.little32(0); result.little32(UInt32(stride * size))
+    for _ in 0..<4 { result.little32(0) }
+    var mask = [UInt8](repeating: 0, count: maskStride * size)
+    for row in 0..<size {
+        for col in 0..<size {
+            let i = (size - 1 - row) * stride + col * 4
+            let alpha = Int(pixels[i + 3])
+            for c in 0..<3 {
+                let straight = alpha == 0 ? 0 : min(255, (Int(pixels[i + c]) * 255 + alpha / 2) / alpha)
+                result.append(UInt8(straight))
+            }
+            result.append(UInt8(alpha))
+            if alpha == 0 { mask[row * maskStride + col / 8] |= UInt8(0x80 >> (col % 8)) }
+        }
+    }
+    result.append(contentsOf: mask)
+    return result
+}
 func ico(_ sizes: [Int], _ variant: Variant) -> Data {
-    let frames = sizes.map { render($0, variant) }
+    let frames = sizes.map { size in
+        let image = render(size, variant)
+        return size < 128 ? dib(image) : png(image)
+    }
     var data = Data()
     data.little16(0); data.little16(1); data.little16(UInt16(sizes.count))
     var offset = 6 + sizes.count * 16
@@ -97,9 +138,9 @@ func ico(_ sizes: [Int], _ variant: Variant) -> Data {
 }
 try ico([16,20,24,32,40,48,64,128,256], .desktop).write(to: output.appendingPathComponent("NRemote.ico"))
 try ico([16,20,24,32,40,48,64], .tray).write(to: output.appendingPathComponent("NRemoteTray.ico"))
-try render(128, .desktop).write(to: output.appendingPathComponent("NRemoteBrand.png"))
-try render(18, .menu).write(to: output.appendingPathComponent("NRemoteMenuTemplate.png"))
-try render(36, .menu).write(to: output.appendingPathComponent("NRemoteMenuTemplate@2x.png"))
+try png(render(128, .desktop)).write(to: output.appendingPathComponent("NRemoteBrand.png"))
+try png(render(18, .menu)).write(to: output.appendingPathComponent("NRemoteMenuTemplate.png"))
+try png(render(36, .menu)).write(to: output.appendingPathComponent("NRemoteMenuTemplate@2x.png"))
 
 let temp = fm.temporaryDirectory.appendingPathComponent("nremote-icons-" + UUID().uuidString)
 try fm.createDirectory(at: temp, withIntermediateDirectories: true)
@@ -107,8 +148,8 @@ defer { try? fm.removeItem(at: temp) }
 let set = temp.appendingPathComponent("NRemote.iconset")
 try fm.createDirectory(at: set, withIntermediateDirectories: false)
 for size in [16,32,128,256,512] {
-    try render(size, .macOS).write(to: set.appendingPathComponent("icon_\(size)x\(size).png"))
-    try render(size * 2, .macOS).write(to: set.appendingPathComponent("icon_\(size)x\(size)@2x.png"))
+    try png(render(size, .macOS)).write(to: set.appendingPathComponent("icon_\(size)x\(size).png"))
+    try png(render(size * 2, .macOS)).write(to: set.appendingPathComponent("icon_\(size)x\(size)@2x.png"))
 }
 let tool = Process()
 tool.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
