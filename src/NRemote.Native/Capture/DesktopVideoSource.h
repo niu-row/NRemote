@@ -13,6 +13,8 @@ public:
     ~DesktopVideoSource();
     HRESULT CaptureLatest(uint32_t timeout_ms, MediaTiming* timing=nullptr);
     HRESULT SubmitLatest(int64_t pts_100ns,bool force_idr,bool repeat);
+    HANDLE CaptureWakeHandle() const noexcept {return static_cast<HANDLE>(nr_capture_wake_handle(capture_));}
+    HANDLE EncoderWakeHandle() const noexcept {return encoder_->WakeHandle();}
     bool EncoderIdle() const noexcept {return encoder_->Idle();}
     HRESULT Poll(EncodedAccessUnit& packet);
     bool DirectCapture() const noexcept {return Cursorless()&&!encoder_->CopiesBorrowedSource();}

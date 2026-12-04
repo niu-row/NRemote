@@ -1,6 +1,7 @@
 #pragma once
 #import <VideoToolbox/VideoToolbox.h>
 #include "../../NRemote.Media/Codec/VideoTypes.h"
+#include "../../NRemote.Media/Timing/MediaWake.h"
 #include <atomic>
 #include <mutex>
 #include <deque>
@@ -19,7 +20,7 @@ void SetColourAttachments(CVPixelBufferRef image,VideoCodec codec);
 
 class Encoder {
 public:
-    explicit Encoder(const EncoderSettings& settings);
+    explicit Encoder(const EncoderSettings& settings,std::shared_ptr<MediaWake> wake={});
     ~Encoder();
     Encoder(const Encoder&)=delete;
     Encoder& operator=(const Encoder&)=delete;
@@ -30,6 +31,7 @@ public:
 private:
     static void Callback(void*,void*,OSStatus,VTEncodeInfoFlags,CMSampleBufferRef);
     void Output(OSStatus,VTEncodeInfoFlags,CMSampleBufferRef);
+    std::shared_ptr<MediaWake> wake_;
     VTCompressionSessionRef session_=nullptr;
     EncoderSettings settings_{};
     std::mutex mutex_;

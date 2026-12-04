@@ -45,6 +45,7 @@ struct CursorlessCapture::Impl {
 };
 CursorlessCapture::CursorlessCapture():impl_(std::make_unique<Impl>()){}
 CursorlessCapture::~CursorlessCapture()=default;
+HANDLE CursorlessCapture::WakeHandle()const noexcept{return impl_->wake->event;}
 std::unique_ptr<CursorlessCapture> CursorlessCapture::Open(ID3D11Device* device,HMONITOR monitor,UINT width,UINT height) noexcept {
     try{
         auto capture=std::unique_ptr<CursorlessCapture>(new CursorlessCapture());

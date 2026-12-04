@@ -12,6 +12,9 @@ public:
     FramePacer(uint32_t fps,Clock::time_point start):
         period_(std::chrono::nanoseconds(1000000000ll/fps)),next_(start){}
     bool Ready(Clock::time_point now) const noexcept {return now>=next_;}
+    Clock::duration UntilReady(Clock::time_point now)const noexcept{
+        return now<next_?next_-now:Clock::duration::zero();
+    }
     bool RepeatDue(Clock::time_point now) const noexcept {
         return !submitted_||now-last_>=std::chrono::milliseconds(100);
     }

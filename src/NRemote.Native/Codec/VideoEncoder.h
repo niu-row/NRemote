@@ -1,6 +1,7 @@
 #pragma once
 #include "../../NRemote.Media/Codec/VideoTypes.h"
 #include "../../NRemote.Media/Timing/EncoderWindow.h"
+#include "EncoderEventWake.h"
 #include <Windows.h>
 #include <d3d11.h>
 #include <mfapi.h>
@@ -25,6 +26,7 @@ public:
     ~VideoEncoder();
     HRESULT Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool force_idr,uint64_t source_revision=0,bool borrowed=false);
     HRESULT Poll(EncodedAccessUnit& packet);
+    HANDLE WakeHandle() const noexcept {return wake_?wake_->Handle():nullptr;}
     bool CopiesBorrowedSource() const noexcept {return borrowed_copy_!=nullptr;}
     bool Idle() const noexcept {return pending_.Empty()&&have_output_==0;}
     const std::wstring& Name() const noexcept { return name_; }
@@ -56,6 +58,7 @@ private:
     ComPtr<IMFActivate> activation_;
     ComPtr<IMFTransform> transform_;
     ComPtr<IMFMediaEventGenerator> events_;
+    ComPtr<EncoderEventWake> wake_;
     DWORD input_id_ = 0, output_id_ = 0;
     unsigned needs_input_ = 0, have_output_ = 0;
     EncoderWindow pending_;

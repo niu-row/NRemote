@@ -48,7 +48,7 @@ void SetColourAttachments(CVPixelBufferRef image,VideoCodec codec){
     CVBufferSetAttachment(image,kCVImageBufferTransferFunctionKey,IsHdr(codec)?kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ:kCVImageBufferTransferFunction_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(image,kCVImageBufferYCbCrMatrixKey,IsHdr(codec)?kCVImageBufferYCbCrMatrix_ITU_R_2020:kCVImageBufferYCbCrMatrix_ITU_R_709_2,kCVAttachmentMode_ShouldPropagate);
 }
-Encoder::Encoder(const EncoderSettings& settings):settings_(settings){
+Encoder::Encoder(const EncoderSettings& settings,std::shared_ptr<MediaWake> wake):wake_(std::move(wake)),settings_(settings){
     @autoreleasepool {
         NSDictionary* spec=@{(__bridge id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES};
         NSDictionary* attrs=@{(__bridge id)kCVPixelBufferPixelFormatTypeKey:@(CaptureFormat(settings.codec)),
@@ -111,6 +111,7 @@ void Encoder::Callback(void* context,void*,OSStatus status,VTEncodeInfoFlags fla
     auto& self=*static_cast<Encoder*>(context);
     try{self.Output(status,flags,sample);}catch(...){self.error_=-1;}
     --self.pending_;
+    if(self.wake_)self.wake_->Notify();
 }
 void Encoder::Output(OSStatus status,VTEncodeInfoFlags flags,CMSampleBufferRef sample){
     if(status!=noErr){error_=status;return;}

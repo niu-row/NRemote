@@ -46,6 +46,8 @@ NR_API int32_t nr_capture_open(const wchar_t* display_id, NrCapture** capture);
 NR_API int32_t nr_capture_open_profile(const wchar_t* display_id,uint32_t codec,NrCapture** capture);
 NR_API int32_t nr_capture_open_profile_ex(const wchar_t* display_id,uint32_t codec,uint32_t cursorless,NrCapture** capture);
 NR_API uint32_t nr_capture_cursorless(const NrCapture* capture);
+// Borrowed wait handle; only the owning capture worker may wait on it.
+void* nr_capture_wake_handle(const NrCapture* capture);
 NR_API int32_t nr_capture_next(NrCapture* capture, uint32_t timeout_ms, NrFrame* info);
 NR_API int32_t nr_capture_get_texture(NrCapture* capture, void** device, void** texture);
 NR_API void nr_capture_close(NrCapture* capture);

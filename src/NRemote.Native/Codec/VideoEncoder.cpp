@@ -156,6 +156,8 @@ HRESULT VideoEncoder::Initialize(ID3D11Device* device, IMFActivate* activation, 
     NR_TRY(manager_->ResetDevice(device_.Get(), reset));
     NR_TRY(transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(manager_.Get())));
     NR_TRY(transform_.As(&events_));
+    wake_.Attach(new EncoderEventWake(events_.Get()));
+    if(!wake_->Handle())return HRESULT_FROM_WIN32(GetLastError());
     DWORD inCount=0,outCount=0;
     NR_TRY(transform_->GetStreamCount(&inCount,&outCount));
     if (inCount != 1 || outCount != 1) return MF_E_INVALIDSTREAMNUMBER;
@@ -189,6 +191,7 @@ HRESULT VideoEncoder::Initialize(ID3D11Device* device, IMFActivate* activation, 
 }
 
 VideoEncoder::~VideoEncoder() {
+    if(wake_)wake_->Stop();
     if (transform_) {
         if (streaming_) {
             transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, input_id_);
@@ -200,14 +203,22 @@ VideoEncoder::~VideoEncoder() {
     events_.Reset();
     transform_.Reset();
     if (activation_) activation_->ShutdownObject();
+    wake_.Reset();
 }
 
 HRESULT VideoEncoder::PumpEvents() {
+    ComPtr<IMFMediaEvent> completed;
+    const auto state=wake_->Take(completed);
+    if(state==S_FALSE)return S_OK;
+    NR_TRY(state);
     for (unsigned i=0; i<128; ++i) {
         ComPtr<IMFMediaEvent> event;
-        HRESULT hr = events_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &event);
-        if (hr == MF_E_NO_EVENTS_AVAILABLE) return S_OK;
-        NR_TRY(hr);
+        if(completed)event=std::move(completed);
+        else{
+            const auto hr=events_->GetEvent(MF_EVENT_FLAG_NO_WAIT,&event);
+            if(hr==MF_E_NO_EVENTS_AVAILABLE)return wake_->Arm();
+            NR_TRY(hr);
+        }
         HRESULT status = S_OK;
         NR_TRY(event->GetStatus(&status));
         NR_TRY(status);
@@ -217,7 +228,7 @@ HRESULT VideoEncoder::PumpEvents() {
         else if (type == METransformHaveOutput) ++have_output_;
         if (needs_input_ > 64 || have_output_ > 64) return E_UNEXPECTED;
     }
-    return S_OK;
+    return wake_->Arm();
 }
 
 HRESULT VideoEncoder::ConvertBorrowedCopy(ID3D11Texture2D* source,ComPtr<ID3D11Texture2D>& result){

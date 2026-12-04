@@ -330,4 +330,5 @@ NR_API int32_t nr_capture_get_texture(NrCapture* capture, void** device, void** 
     return S_OK;
 }
 NR_API uint32_t nr_capture_cursorless(const NrCapture* capture){return capture&&capture->clean?1u:0u;}
+void* nr_capture_wake_handle(const NrCapture* capture){return capture&&capture->clean?capture->clean->WakeHandle():nullptr;}
 NR_API void nr_capture_close(NrCapture* capture) { delete capture; }

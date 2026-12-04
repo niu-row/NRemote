@@ -39,6 +39,7 @@ public:
             frame=CVPixelBufferRetain(image);++revision;
         }
         ready.notify_one();
+        if(wake)wake->Notify();
     }
     CVPixelBufferRef Latest(uint64_t& version,uint64_t known,bool repeat,bool wait){
         std::unique_lock lock(mutex);
@@ -51,6 +52,7 @@ public:
     std::atomic<bool> stopped{false};
     std::atomic<int32_t> error{0},audio_error{0};
     std::shared_ptr<nr::AudioFifo> audio;
+    std::shared_ptr<nr::MediaWake> wake;
 private:
     std::mutex mutex;
     std::condition_variable ready;
@@ -113,10 +115,11 @@ private:
 namespace {
 class Capture {
 public:
-    Capture(NrMacDisplay display,const nr::EncoderSettings& settings,std::shared_ptr<nr::AudioFifo> audio):display_(display){
+    Capture(NrMacDisplay display,const nr::EncoderSettings& settings,std::shared_ptr<nr::AudioFifo> audio,std::shared_ptr<nr::MediaWake> wake):display_(display){
         @autoreleasepool {
             if(!(nr_mac_permissions()&1))throw std::runtime_error("Screen Recording permission is required");
             output_=[NRCaptureOutput new];output_->slot=std::make_shared<FrameSlot>();
+            output_->slot->wake=std::move(wake);
             output_->slot->width=settings.width;output_->slot->height=settings.height;output_->slot->audio=audio;output_->slot->codec=settings.codec;
             dispatch_semaphore_t ready=dispatch_semaphore_create(0);
             __block SCDisplay* target=nil;
@@ -339,7 +342,8 @@ struct NrMacMedia {
     std::atomic<int32_t> error{0};
     std::atomic<uint64_t> processed{0};
     std::shared_ptr<PresentationCounters> counters=std::make_shared<PresentationCounters>();
-    ~NrMacMedia(){stop=true;if(audio_worker.joinable())audio_worker.join();if(worker.joinable())worker.join();capture.reset();encoder.reset();if(peer)peer->Close();}
+    std::shared_ptr<nr::MediaWake> wake=std::make_shared<nr::MediaWake>();
+    ~NrMacMedia(){stop=true;wake->Notify();if(audio_worker.joinable())audio_worker.join();if(worker.joinable())worker.join();capture.reset();encoder.reset();if(peer)peer->Close();}
     bool Running()const{return !stop&&!error&&!peer->Failed();}
 };
 namespace {
@@ -370,6 +374,7 @@ void host_worker(NrMacMedia& media){
             bool idr=true;uint64_t lastRevision=0;
             while(media.Running()){
                 @autoreleasepool {
+                    const auto epoch=media.wake->Epoch();
                     auto now=std::chrono::steady_clock::now();
                     if(media.capture->Error()||media.encoder->Error()){media.error=-11;return;}
                     if(now-lastCheck>500ms){if(!media.capture->Current()){media.error=-12;return;}lastCheck=now;}
@@ -388,7 +393,7 @@ void host_worker(NrMacMedia& media){
                         const auto source_start=nr::MediaClock::now();
                         uint64_t version=0;
                         const bool repeat=idr||pacer.RepeatDue(now);
-                        if(auto frame=media.capture->Latest(version,lastRevision,repeat,media.encoder->Idle())){
+                        if(auto frame=media.capture->Latest(version,lastRevision,repeat,false)){
                             now=nr::MediaClock::now();
                             int64_t pts=std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count()/100;
                             if(media.encoder->Submit(frame,pts,idr)){
@@ -397,9 +402,13 @@ void host_worker(NrMacMedia& media){
                                 encode_timing.Accepted(pts,source_start);
                             }
                             CVPixelBufferRelease(frame);
-                        }else if(nr::MediaClock::now()-source_start>=1ms)continue;
+                        }
                     }
-                    std::this_thread::sleep_for(1ms);
+                    const auto cadence=pacer.UntilReady(nr::MediaClock::now());
+                    const auto maximum=nr::MediaClock::duration(20ms);
+                    // Wake on changed pixels or completed output; a bounded
+                    // deadline still handles idle repeats, recovery and stop.
+                    media.wake->Wait(epoch,cadence>nr::MediaClock::duration::zero()?std::min(cadence,maximum):maximum);
                 }
             }
             if(!media.stop)media.error=-13;
@@ -410,7 +419,6 @@ void view_worker(NrMacMedia& media){
     @autoreleasepool {
         try{
             auto decoder=std::make_unique<nr::mac::Decoder>(media.settings);
-            if(!wait_peer(media))return;
             DisplayMailbox mailbox(media.counters->timing);
             std::thread render_worker([&]{
                 @autoreleasepool {
@@ -431,6 +439,7 @@ void view_worker(NrMacMedia& media){
                 DisplayMailbox& box;std::thread& worker;
                 ~RenderJoin(){box.Close();if(worker.joinable())worker.join();}
             } join{mailbox,render_worker};
+            if(!wait_peer(media))return;
             media.peer->RequestKeyframe();auto lastOpen=std::chrono::steady_clock::now(),lastReset=lastOpen-10s;
             while(media.Running()){
                 @autoreleasepool {
@@ -465,10 +474,10 @@ int32_t nr_mac_media_host(uint32_t display,const char* local,const char* remote,
             auto media=std::make_unique<NrMacMedia>();
             media->settings={info->width,info->height,info->fps,info->bitrate,static_cast<nr::VideoCodec>(info->codec)};
             media->audio=info->audio!=0;media->peer=nr::RtcPeer::Create(true,local,remote,media->audio,media->settings.codec);
-            media->encoder=std::make_unique<nr::mac::Encoder>(media->settings);
+            media->encoder=std::make_unique<nr::mac::Encoder>(media->settings,media->wake);
             if(media->audio)media->audio_fifo=std::make_shared<nr::AudioFifo>();
             if(nr::IsHdr(media->settings.codec)&&!nr_mac_display_hdr(display))return -4;
-            media->capture=std::make_unique<Capture>(actual,media->settings,media->audio_fifo);
+            media->capture=std::make_unique<Capture>(actual,media->settings,media->audio_fifo,media->wake);
             // Verify the actual capture format before accepting a colour profile.
             auto until=std::chrono::steady_clock::now()+3s;
             for(;;){

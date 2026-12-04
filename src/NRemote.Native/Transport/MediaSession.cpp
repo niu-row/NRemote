@@ -12,6 +12,7 @@
 #include <thread>
 #include <future>
 #include <chrono>
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -30,10 +31,26 @@ public:
     MediaWait():timer_(CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
         TIMER_MODIFY_STATE|SYNCHRONIZE)){}
     ~MediaWait(){if(timer_)CloseHandle(timer_);}
-    void PollDelay() const noexcept {
-        LARGE_INTEGER due{};due.QuadPart=-10000;
-        if(!timer_||!SetWaitableTimer(timer_,&due,0,nullptr,nullptr,FALSE)||
-            WaitForSingleObject(timer_,20)!=WAIT_OBJECT_0)std::this_thread::sleep_for(1ms);
+    void Wait(HANDLE encoder,HANDLE capture,nr::MediaClock::duration delay) const noexcept {
+        // Bound shutdown and error detection even at very low frame rates.
+        delay=(std::min)(delay,nr::MediaClock::duration(20ms));
+        if(delay<=nr::MediaClock::duration::zero())delay=1ms;
+        HANDLE handles[3]{};
+        DWORD count=0;
+        if(encoder)handles[count++]=encoder;
+        if(capture)handles[count++]=capture;
+        using Tick=std::chrono::duration<int64_t,std::ratio<1,10000000>>;
+        LARGE_INTEGER due{};due.QuadPart=-std::chrono::ceil<Tick>(delay).count();
+        if(timer_&&SetWaitableTimer(timer_,&due,0,nullptr,nullptr,FALSE)){
+            handles[count++]=timer_;
+            if(WaitForMultipleObjects(count,handles,FALSE,40)<WAIT_OBJECT_0+count)return;
+            --count;
+        }
+        // Older Windows versions without a high-resolution timer still
+        // benefit from the same capture/encoder event notifications.
+        if(count)WaitForMultipleObjects(count,handles,FALSE,
+            static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(delay).count()));
+        else std::this_thread::sleep_for(delay);
     }
 private:
     HANDLE timer_;
@@ -96,6 +113,7 @@ void host_worker(NrMedia& session,std::wstring display,uint32_t fps,uint32_t bit
         nr::FramePacer pacer(settings.fps,start);
         nr::EncodeTiming encode_timing;
         MediaWait wait;
+        const auto captureWake=source->CaptureWakeHandle();
         bool idr=true;
         while(session.Running()) {
             if(!session.peer->IsOpen()) {
@@ -123,7 +141,7 @@ void host_worker(NrMedia& session,std::wstring display,uint32_t fps,uint32_t bit
                 const auto source_start=nr::MediaClock::now();
                 // Block briefly on the capture event only when there is no
                 // encoder output to drain. Never delay a pending encoded frame.
-                const auto timeout=source->EncoderIdle()&&!idr&&!pacer.RepeatDue(now)?4u:0u;
+                const auto timeout=!captureWake&&source->EncoderIdle()&&!idr&&!pacer.RepeatDue(now)?4u:0u;
                 hr=source->CaptureLatest(timeout,&session.timing);
                 if(FAILED(hr)){finish(hr);return;}
                 now=nr::MediaClock::now();
@@ -133,7 +151,12 @@ void host_worker(NrMedia& session,std::wstring display,uint32_t fps,uint32_t bit
                 if(hr==S_OK){pacer.Submitted(now);idr=false;encode_timing.Accepted(ticks,source_start);}
                 if(hr==S_FALSE&&nr::MediaClock::now()-source_start>=1ms)continue;
             }
-            wait.PollDelay();
+            const auto cadence=pacer.UntilReady(nr::MediaClock::now());
+            const bool due=cadence<=nr::MediaClock::duration::zero();
+            // For WGC, a new capture or a completed encode wakes the host
+            // immediately. DXGI duplication has no waitable capture handle.
+            const auto delay=due?(captureWake?nr::MediaClock::duration(20ms):nr::MediaClock::duration(1ms)):cadence;
+            wait.Wait(source->EncoderWakeHandle(),due?captureWake:nullptr,delay);
         }
         if(!session.stop)finish(ConnectionLost);
     }catch(const std::bad_alloc&){finish(E_OUTOFMEMORY);}
