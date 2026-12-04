@@ -351,24 +351,26 @@ static bool verifyWheelInput(){
     };
     if(send(kCGScrollEventUnitLine,1)!=120||send(kCGScrollEventUnitLine,-2)!=-240||
         send(kCGScrollEventUnitLine,30)!=1200)return false;
-    if(send(kCGScrollEventUnitPixel,3,kCGScrollPhaseBegan)!=0||
-        send(kCGScrollEventUnitPixel,3,kCGScrollPhaseChanged)!=0||
-        send(kCGScrollEventUnitPixel,4,kCGScrollPhaseChanged)!=120)return false;
-    if(send(kCGScrollEventUnitPixel,5,kCGScrollPhaseChanged)!=0||
+    // Every small active movement is delivered immediately, not only
+    // once the combined gesture crosses a complete 120-unit detent.
+    if(send(kCGScrollEventUnitPixel,1,kCGScrollPhaseBegan)!=12||
+        send(kCGScrollEventUnitPixel,3,kCGScrollPhaseChanged)!=36||
+        send(kCGScrollEventUnitPixel,6,kCGScrollPhaseChanged)!=72||
         send(kCGScrollEventUnitPixel,80,kCGScrollPhaseEnded)!=0)return false;
     for(int64_t phase:{kCGMomentumScrollPhaseBegin,kCGMomentumScrollPhaseContinue,kCGMomentumScrollPhaseEnd})
         if(send(kCGScrollEventUnitPixel,80,0,phase)!=0)return false;
-    if(send(kCGScrollEventUnitPixel,-5,kCGScrollPhaseBegan)!=0||
-        send(kCGScrollEventUnitPixel,-5,kCGScrollPhaseChanged)!=-120)return false;
-    // Old partial input must not leak through a gesture change or release.
-    if(send(kCGScrollEventUnitPixel,6,kCGScrollPhaseChanged)!=0)return false;
+    // Separate short gestures must deliver their movement too.
+    for(int i=0;i<5;++i){
+        if(send(kCGScrollEventUnitPixel,2,kCGScrollPhaseBegan)!=24||
+            send(kCGScrollEventUnitPixel,0,kCGScrollPhaseEnded)!=0)return false;
+    }
+    if(send(kCGScrollEventUnitPixel,-1,kCGScrollPhaseBegan)!=-12||
+        send(kCGScrollEventUnitPixel,1,kCGScrollPhaseChanged)!=12||
+        send(kCGScrollEventUnitPixel,20,kCGScrollPhaseCancelled)!=0)return false;
+    // Switching devices preserves ordinary 120-unit wheel steps.
     wheel.Reset();
-    if(send(kCGScrollEventUnitPixel,4,kCGScrollPhaseChanged)!=0)return false;
-    if(send(kCGScrollEventUnitPixel,-6,kCGScrollPhaseChanged)!=0||
-        send(kCGScrollEventUnitPixel,-4,kCGScrollPhaseChanged)!=-120)return false;
-    return send(kCGScrollEventUnitPixel,8,kCGScrollPhaseBegan)==0&&
-        send(kCGScrollEventUnitPixel,20,kCGScrollPhaseCancelled)==0&&
-        send(kCGScrollEventUnitLine,1)==120;
+    return send(kCGScrollEventUnitPixel,1,kCGScrollPhaseBegan)==12&&
+        send(kCGScrollEventUnitLine,-1)==-120;
 }
 static int moves=0,releases=0;
 static void viewer_event(int32_t kind,int32_t,int32_t,uint32_t,int32_t,const NrMacViewport*){
@@ -431,7 +433,7 @@ int main(int argc,char** argv){
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if(!verifyWheelInput()){fprintf(stderr,"Wheel input probe failed.\n");return 1;}
-        puts("PASS native wheel detents, precision accumulation, direction changes, gesture reset and momentum suppression.");
+        puts("PASS immediate high-resolution wheel deltas, ordinary detents, short gestures, direction changes and momentum suppression.");
         // Hidden, never orders front, activates, captures a screen, or
         // posts an input event to the user's running remote application.
         auto v=nr_create_video_view("NRemote fullscreen layout verification",viewer_event);

@@ -5,10 +5,10 @@
 #include <cstdint>
 
 namespace nr::mac {
-// Traditional wheel input: use AppKit's native line delta, not the precise
-// point delta multiplied by a locally chosen sensitivity. Only complete
-// Windows wheel detents are emitted; the receiver/target application owns
-// scrolling distance and behavior.
+// High-resolution Windows wheel input: use AppKit's native line delta,
+// with 120 units per detent. Send fractional detents immediately; Windows
+// and the target application decide when/how far to scroll. No momentum
+// synthesis or sensitivity multiplier is applied.
 class WheelInput final {
 public:
     void Reset() noexcept { remainder_=0; precise_=false; }
@@ -27,16 +27,13 @@ public:
         const double lines=precise?event.deltaY:event.scrollingDeltaY;
         if(!std::isfinite(lines)){Reset();return 0;}
         if(lines==0)return 0;
-        // Do not carry a partial detent in the old direction into a reversal.
-        if(remainder_*lines<0)remainder_=0;
-        double total=std::clamp(remainder_+lines,-10.0,10.0);
-        // The native fixed-point line delta may sum to just below an integer.
-        // Correct only tiny representation errors at complete detent edges.
-        const double nearest=std::round(total);
-        if(nearest!=0&&std::abs(total-nearest)<1.0/1024)total=nearest;
-        const auto detents=static_cast<int32_t>(std::trunc(total));
-        remainder_=total-detents;
-        return detents*120;
+        // The Windows protocol permits nonzero deltas smaller than 120.
+        // Quantize only to an integer wire unit, preserving the tiny
+        // rounding error; never hold a whole partial detent in the viewer.
+        const double total=std::clamp(lines*120.0+remainder_,-1200.0,1200.0);
+        const auto units=static_cast<int32_t>(std::round(total));
+        remainder_=total-units;
+        return units;
     }
 private:
     double remainder_=0;
