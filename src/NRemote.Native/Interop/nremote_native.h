@@ -88,10 +88,11 @@ struct NrDesktopEncodeProbe {
     uint32_t stage;
     int32_t error;
     uint32_t width, height, frames_in, frames_out, keyframes;
+    uint32_t cursorless, direct_capture;
     wchar_t adapter[128];
     wchar_t encoder[128];
 };
-NR_API int32_t nr_desktop_encode_probe(const wchar_t* display_id, uint32_t fps, uint32_t bitrate, NrDesktopEncodeProbe* result);
+NR_API int32_t nr_desktop_encode_probe(const wchar_t* display_id, uint32_t fps, uint32_t bitrate,uint32_t cursorless,NrDesktopEncodeProbe* result);
 
 struct NrMedia;
 struct NrMediaInfo { uint32_t width, height, fps, bitrate, audio, codec, cursorless; };

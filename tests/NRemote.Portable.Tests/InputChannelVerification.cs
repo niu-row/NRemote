@@ -76,9 +76,27 @@ internal static class InputChannelVerification
             }
             finally{clipboard.Release.TrySetResult();}
             Check((await read).Accepted,"Clipboard completion failed.");
-            await session.SendInputAsync(Key(true),ct);
             var mode=new DisplayMode{Width=1600,Height=900,RefreshMillihz=60000};
-            var resized=await session.ResizeDesktopAsync(mode,0,Answer,ct);
+            var blocked=new InputBarrier();
+            probe.Barrier=blocked;
+            Task<DesktopOffer>? transition=null;
+            try
+            {
+                await session.QueueInputAsync(Key(true),ct).WaitAsync(TimeSpan.FromSeconds(1),ct);
+                await blocked.Entered.Task.WaitAsync(ct);
+                for(int i=1;i<8;++i)
+                    await session.QueueInputAsync(Key((i&1)==0),ct).WaitAsync(TimeSpan.FromSeconds(1),ct);
+                using var cancel=new CancellationTokenSource();
+                var ninth=session.QueueInputAsync(Key(true),cancel.Token);
+                Check(!ninth.IsCompleted,"Input credit window is unbounded.");
+                await cancel.CancelAsync();
+                await Reject<OperationCanceledException>(()=>ninth);
+                transition=session.ResizeDesktopAsync(mode,0,Answer,ct);
+                Check(!transition.IsCompleted&&probe.Offer.Generation==1,"Resize skipped its input fence.");
+            }
+            finally{blocked.Release.TrySetResult();}
+            var resized=await transition!;
+            Check(probe.AppliedKeys>=10,"Pipelined key batches were lost.");
             Check(resized.Accepted&&resized.Generation==2&&!probe.Held,"Resize did not release previous generation input.");
             await Reject<InvalidDataException>(()=>session.SendInputAsync(Key(true,1),ct));
             await session.SendInputAsync(Key(true,2),ct);
@@ -98,7 +116,7 @@ internal static class InputChannelVerification
             bt.Revoke(a.Id);
             await next.Ended.Task.WaitAsync(ct);
             Check(!next.Held,"Revocation retained injected keys.");
-            Console.WriteLine("PASS independent authenticated input lane during blocked clipboard; token rejection, ordered key release, generation transition, desktop restart and revocation.");
+            Console.WriteLine("PASS independent authenticated input lane; eight writes without round trips, bounded credit, ordered acknowledgement fence, desktop restart and revocation.");
         }
         finally{if(Directory.Exists(root))Directory.Delete(root,true);}
     }
@@ -112,6 +130,11 @@ internal static class InputChannelVerification
         public Task WriteTextAsync(string text,CancellationToken ct)=>Task.CompletedTask;
     }
 
+    private sealed class InputBarrier
+    {
+        public TaskCompletionSource Entered{get;}=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release{get;}=new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
     private sealed class ProbeDesktop(Display display,DesktopStart request):IHostDesktopSession
     {
         public DesktopOffer Offer{get;private set;}=new(){Accepted=true,Display=display.Clone(),
@@ -120,14 +143,21 @@ internal static class InputChannelVerification
             DynamicFollow=true,ConfigurationApplied=true};
         public bool IsHealthy=>!Disposed;
         public bool Held,Disposed,RejectResize;
+        public InputBarrier? Barrier;
+        public int AppliedKeys;
         public TaskCompletionSource Ended{get;}=new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task ApplyAnswerAsync(DesktopAnswer answer,CancellationToken ct)=>Task.CompletedTask;
         public void HandleInput(InputBatch batch)
         {
             Check(!Disposed&&batch.Generation==Offer.Generation,"Input crossed desktop lifetime.");
+            if(Interlocked.Exchange(ref Barrier,null) is { } barrier)
+            {
+                barrier.Entered.TrySetResult();
+                barrier.Release.Task.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+            }
             foreach(var e in batch.Events)
                 if(e.Kind==InputKind.InputReleaseAll)Held=false;
-                else if(e.Kind==InputKind.InputKey)Held=e.Down;
+                else if(e.Kind==InputKind.InputKey){Held=e.Down;AppliedKeys++;}
         }
         public Task<DesktopOffer> ResizeAsync(DesktopResize request,CancellationToken ct)
         {

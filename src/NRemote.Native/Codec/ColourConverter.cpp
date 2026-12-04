@@ -105,20 +105,28 @@ HRESULT ColourConverter::Allocate(ComPtr<ID3D11Texture2D>& texture,
     }
     return S_OK;
 }
-HRESULT ColourConverter::Convert(ID3D11Texture2D* source,ComPtr<ID3D11Texture2D>& result){
+HRESULT ColourConverter::Convert(ID3D11Texture2D* source,ComPtr<ID3D11Texture2D>& result,bool borrowed){
     if(!source)return E_POINTER;
     D3D11_TEXTURE2D_DESC d{};source->GetDesc(&d);
     if(d.Width!=settings_.width||d.Height!=settings_.height||d.ArraySize!=1||d.MipLevels!=1||
        d.Format!=(Is444(settings_.codec)?DXGI_FORMAT_B8G8R8A8_UNORM:DXGI_FORMAT_R16G16B16A16_FLOAT))
         return MF_E_INVALIDMEDIATYPE;
-    if(source_.Get()!=source||!source_view_){
-        ComPtr<ID3D11ShaderResourceView> view;
-        NR_TRY(device_->CreateShaderResourceView(source,nullptr,&view));
-        source_=source;source_view_=std::move(view);
+    ComPtr<ID3D11ShaderResourceView> transient;
+    ID3D11ShaderResourceView* input=nullptr;
+    if(borrowed){
+        NR_TRY(device_->CreateShaderResourceView(source,nullptr,&transient));
+        input=transient.Get();
+    }else{
+        if(source_.Get()!=source||!source_view_){
+            ComPtr<ID3D11ShaderResourceView> view;
+            NR_TRY(device_->CreateShaderResourceView(source,nullptr,&view));
+            source_=source;source_view_=std::move(view);
+        }
+        input=source_view_.Get();
     }
     ComPtr<ID3D11UnorderedAccessView> a,b;
     NR_TRY(Allocate(result,a,b));
-    ID3D11ShaderResourceView* inputs[]={source_view_.Get()};
+    ID3D11ShaderResourceView* inputs[]={input};
     ID3D11UnorderedAccessView* outputs[]={a.Get()};
     context_->CSSetShaderResources(0,1,inputs);
     context_->CSSetShader(luma_.Get(),nullptr,0);

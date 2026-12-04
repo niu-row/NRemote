@@ -58,6 +58,12 @@ Encoder::Encoder(const EncoderSettings& settings):settings_(settings){
                 (__bridge CFDictionaryRef)spec,(__bridge CFDictionaryRef)attrs,nullptr,Callback,this,&session_),"Hardware video encoder creation");
             property(session_,kVTCompressionPropertyKey_RealTime,kCFBooleanTrue);
             property(session_,kVTCompressionPropertyKey_AllowFrameReordering,kCFBooleanFalse);
+            // Bound lookahead independently of the caller's pending window.
+            // A frame may still encode asynchronously, but the compressor
+            // cannot silently accumulate a multi-frame delay.
+            VTSessionSetProperty(session_,kVTCompressionPropertyKey_MaxFrameDelayCount,(__bridge CFNumberRef)@1);
+            if(@available(macOS 15.0,*))
+                VTSessionSetProperty(session_,kVTCompressionPropertyKey_SuggestedLookAheadFrameCount,(__bridge CFNumberRef)@0);
             CFStringRef profile=Is444(settings.codec)?CFSTR("HEVC_Main44410_AutoLevel"):
                 IsHdr(settings.codec)?kVTProfileLevel_HEVC_Main10_AutoLevel:
                 IsHevc(settings.codec)?kVTProfileLevel_HEVC_Main_AutoLevel:kVTProfileLevel_H264_Main_AutoLevel;

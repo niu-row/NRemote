@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Threading.Channels;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -7,6 +10,39 @@ using Google.Protobuf;
 using NRemote.Protocol;
 
 namespace NRemote.Core;
+
+// Wire format after authenticated InputOpen: four-byte big-endian size,
+// InputBatch protobuf, and one ordered 0x01 acknowledgement per batch.
+// Only the input lane uses this compact format.
+internal sealed class InputWire(SslStream ssl)
+{
+    private readonly byte[] _frame=new byte[InputChannelScope.MaxFrameBytes+4];
+    private readonly byte[] _ack=new byte[1];
+    private static readonly byte[] Accepted=[1];
+
+    public async ValueTask WriteBatchAsync(InputBatch batch,CancellationToken ct)
+    {
+        var size=batch.CalculateSize();
+        if(size<=0||size>InputChannelScope.MaxFrameBytes)throw new InvalidDataException("Invalid input frame.");
+        BinaryPrimitives.WriteInt32BigEndian(_frame,size);
+        batch.WriteTo(_frame.AsSpan(4,size));
+        await ssl.WriteAsync(_frame.AsMemory(0,size+4),ct).ConfigureAwait(false);
+    }
+    public async ValueTask<InputBatch> ReadBatchAsync(CancellationToken ct)
+    {
+        await ssl.ReadExactlyAsync(_frame.AsMemory(0,4),ct).ConfigureAwait(false);
+        var size=BinaryPrimitives.ReadInt32BigEndian(_frame);
+        if(size<=0||size>InputChannelScope.MaxFrameBytes)throw new InvalidDataException("Invalid input frame.");
+        await ssl.ReadExactlyAsync(_frame.AsMemory(4,size),ct).ConfigureAwait(false);
+        return InputBatch.Parser.ParseFrom(_frame,4,size);
+    }
+    public ValueTask AckAsync(CancellationToken ct)=>ssl.WriteAsync(Accepted.AsMemory(),ct);
+    public async ValueTask ReadAckAsync(CancellationToken ct)
+    {
+        await ssl.ReadExactlyAsync(_ack.AsMemory(),ct).ConfigureAwait(false);
+        if(_ack[0]!=1)throw new InvalidDataException("Invalid input acknowledgement.");
+    }
+}
 
 // An exclusive, reliable input lane bound to the parent control session.
 // The desktop gate protects native input and cursor access against disposal
@@ -107,15 +143,13 @@ internal sealed class InputChannelScope : IAsyncDisposable
             try
             {
                 await SecureHandshake.WriteDecisionAsync(ssl,true,ct).ConfigureAwait(false);
+                var wire=new InputWire(ssl);
                 while(!ct.IsCancellationRequested)
                 {
-                    var request=await FrameCodec.ReadAsync(ssl,ct,MaxFrameBytes).ConfigureAwait(false);
-                    if(request.PayloadCase!=Envelope.PayloadOneofCase.InputBatch)
-                        throw new InvalidDataException("Unexpected input channel message.");
-                    var batch=request.InputBatch;
+                    var batch=await wire.ReadBatchAsync(ct).ConfigureAwait(false);
                     DesktopProtocol.Validate(batch);
                     lock(_gate)Authorized(batch.Generation).HandleInput(batch);
-                    await SecureHandshake.WriteDecisionAsync(ssl,true,ct).ConfigureAwait(false);
+                    await wire.AckAsync(ct).ConfigureAwait(false);
                 }
             }
             catch(Exception ex) when(FileTransferWire.ExpectedFailure(ex)){}
@@ -166,27 +200,48 @@ internal sealed class InputChannelClient(
     DeviceIdentity identity,string peer,IPAddress local,IPEndPoint endpoint,ByteString token,
     CancellationToken parent,Action abortControl)
 {
-    private readonly SemaphoreSlim _gate=new(1,1);
+    private const int MaxInFlight=8;
+    private static readonly TimeSpan AckDeadline=TimeSpan.FromSeconds(2);
+    private sealed class Receipt
+    {
+        public readonly long Started=Stopwatch.GetTimestamp();
+        public readonly TaskCompletionSource<bool> Done=new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+    private readonly SemaphoreSlim _gate=new(1,1),_credits=new(MaxInFlight,MaxInFlight);
+    private readonly Channel<Receipt> _receipts=Channel.CreateBounded<Receipt>(new BoundedChannelOptions(MaxInFlight)
+        {SingleReader=true,SingleWriter=false,AllowSynchronousContinuations=false});
     private TcpClient? _tcp;
     private SslStream? _ssl;
+    private InputWire? _wire;
+    private Task? _ackWorker;
+    private Receipt? _lastReceipt;
     private long _stamp;
+    private double _ackMs;
     private int _aborted;
+    public double AcknowledgementMs=>Volatile.Read(ref _ackMs);
     private void EnsureOpen()=>ObjectDisposedException.ThrowIf(Volatile.Read(ref _aborted)!=0,this);
 
     public async Task<Transition> EnterTransitionAsync(CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
+        var previous=Volatile.Read(ref _stamp);
+        var epoch=unchecked((previous&~0xffffffffL)+(1L<<32));
         try
         {
             EnsureOpen();
-            var previous=Volatile.Read(ref _stamp);
-            // Advance the epoch even for a rejected resize. Old queued
-            // operations must not be replayed across the transition.
-            var epoch=unchecked((previous&~0xffffffffL)+(1L<<32));
+            // Advance the epoch before the fence: callers arriving during
+            // resize cannot queue old coordinates for the next generation.
             Volatile.Write(ref _stamp,epoch);
+            if(_lastReceipt is { } last&&!await last.Done.Task.WaitAsync(ct).ConfigureAwait(false))
+                throw new IOException("Input acknowledgement failed.");
+            EnsureOpen();
             return new(this,epoch,unchecked((uint)previous));
         }
-        catch{_gate.Release();throw;}
+        catch
+        {
+            Volatile.Write(ref _stamp,epoch|unchecked((uint)previous));
+            _gate.Release();throw;
+        }
     }
 
     public sealed class Transition(InputChannelClient owner,long epoch,uint generation):IDisposable
@@ -196,6 +251,7 @@ internal sealed class InputChannelClient(
         {
             if(next!=0)await owner.OpenAsync(ct).ConfigureAwait(false);
             _generation=next;
+            Volatile.Write(ref owner._ackMs,0);
         }
         public void Dispose()
         {
@@ -218,38 +274,102 @@ internal sealed class InputChannelClient(
         await FrameCodec.WriteAsync(_ssl,new Envelope{InputOpen=new InputOpen{Token=token}},deadline.Token).ConfigureAwait(false);
         if(!await SecureHandshake.ReadDecisionAsync(_ssl,deadline.Token).ConfigureAwait(false))
             throw new AuthenticationException("Dedicated input channel rejected.");
+        EnsureOpen();
+        _wire=new InputWire(_ssl);
+        _ackWorker=ReadAcknowledgementsAsync(_wire);
     }
 
-    public async Task SendAsync(InputBatch batch,CancellationToken ct)
+    private async Task ReadAcknowledgementsAsync(InputWire wire)
+    {
+        try
+        {
+            await foreach(var receipt in _receipts.Reader.ReadAllAsync(parent).ConfigureAwait(false))
+            {
+                bool accepted=false;
+                try
+                {
+                    using var deadline=CancellationTokenSource.CreateLinkedTokenSource(parent);
+                    var remaining=AckDeadline-Stopwatch.GetElapsedTime(receipt.Started);
+                    if(remaining<=TimeSpan.Zero)throw new TimeoutException("Input acknowledgement expired.");
+                    deadline.CancelAfter(remaining);
+                    await wire.ReadAckAsync(deadline.Token).ConfigureAwait(false);
+                    Volatile.Write(ref _ackMs,Stopwatch.GetElapsedTime(receipt.Started).TotalMilliseconds);
+                    accepted=true;
+                }
+                finally
+                {
+                    receipt.Done.TrySetResult(accepted);
+                    _credits.Release();
+                }
+            }
+        }
+        catch
+        {
+            Abort();abortControl();
+        }
+        finally
+        {
+            while(_receipts.Reader.TryRead(out var remaining))
+            {
+                remaining.Done.TrySetResult(false);_credits.Release();
+            }
+        }
+    }
+
+    // A live viewer awaits only the TLS write, not a round trip. The ordered
+    // reader owns acknowledgements and limits unconfirmed batches to eight.
+    // Explicit callers retain applied-input semantics by awaiting the receipt.
+    public async Task SendAsync(InputBatch batch,CancellationToken ct,bool acknowledged)
     {
         var stamp=Volatile.Read(ref _stamp);
         var generation=unchecked((uint)stamp);
         if(generation==0)throw new InvalidOperationException("Remote input is not authorized.");
         if(batch.Generation!=0&&batch.Generation!=generation)throw new InvalidDataException("Stale input generation.");
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct,parent);
+        Receipt? receipt=null;
         await _gate.WaitAsync(deadline.Token).ConfigureAwait(false);
+        bool credit=false;
         try
         {
             EnsureOpen();
-            if(stamp!=Volatile.Read(ref _stamp)||_ssl is null)
+            if(stamp!=Volatile.Read(ref _stamp)||_wire is null)
                 throw new InvalidOperationException("Stale input generation.");
+            deadline.CancelAfter(AckDeadline);
+            await _credits.WaitAsync(deadline.Token).ConfigureAwait(false);
+            credit=true;
+            EnsureOpen();
             var outgoing=batch.Clone();outgoing.Generation=generation;
-            deadline.CancelAfter(TimeSpan.FromSeconds(5));
             deadline.Token.ThrowIfCancellationRequested();
+            receipt=new Receipt();
             try
             {
-                await FrameCodec.WriteAsync(_ssl,new Envelope{InputBatch=outgoing},deadline.Token).ConfigureAwait(false);
-                if(!await SecureHandshake.ReadDecisionAsync(_ssl,deadline.Token).ConfigureAwait(false))
-                    throw new AuthenticationException("Remote input rejected.");
+                await _wire.WriteBatchAsync(outgoing,deadline.Token).ConfigureAwait(false);
+                if(!_receipts.Writer.TryWrite(receipt))throw new IOException("Input acknowledgement channel ended.");
+                _lastReceipt=receipt;
+                credit=false; // The reader now owns this credit.
             }
             catch{Abort();abortControl();throw;}
         }
-        finally{_gate.Release();}
+        finally
+        {
+            if(credit)_credits.Release();
+            _gate.Release();
+        }
+        if(acknowledged)
+        {
+            try
+            {
+                if(!await receipt!.Done.Task.WaitAsync(deadline.Token).ConfigureAwait(false))
+                    throw new IOException("Input acknowledgement failed.");
+            }
+            catch{Abort();abortControl();throw;}
+        }
     }
 
     public void Abort()
     {
         Interlocked.Exchange(ref _aborted,1);
+        _receipts.Writer.TryComplete();
         Volatile.Read(ref _tcp)?.Dispose();
     }
 
@@ -257,7 +377,11 @@ internal sealed class InputChannelClient(
     {
         Abort();
         await _gate.WaitAsync().ConfigureAwait(false);
-        try{if(_ssl is not null)await _ssl.DisposeAsync().ConfigureAwait(false);}
+        try
+        {
+            if(_ackWorker is not null)await _ackWorker.ConfigureAwait(false);
+            if(_ssl is not null)await _ssl.DisposeAsync().ConfigureAwait(false);
+        }
         finally{_tcp?.Dispose();_gate.Release();}
     }
 }

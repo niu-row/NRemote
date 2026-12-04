@@ -217,8 +217,19 @@ public sealed class ControlSession : IAsyncDisposable
     {
         EnsureUsable();
         DesktopProtocol.Validate(batch);
-        return (_input??throw new InvalidOperationException("Remote input is not authorized.")).SendAsync(batch,ct);
+        return (_input??throw new InvalidOperationException("Remote input is not authorized.")).SendAsync(batch,ct,true);
     }
+
+    // For the interactive viewer: return once written, with bounded
+    // outstanding acknowledgements. Stop/resize automatically fence input.
+    public Task QueueInputAsync(InputBatch batch,CancellationToken ct=default)
+    {
+        EnsureUsable();
+        DesktopProtocol.Validate(batch);
+        return (_input??throw new InvalidOperationException("Remote input is not authorized.")).SendAsync(batch,ct,false);
+    }
+
+    public double InputAcknowledgementMs=>_input?.AcknowledgementMs??0;
 
     public async Task<CursorState?> ReadCursorAsync(ulong knownShape, CancellationToken ct = default)
     {

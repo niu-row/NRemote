@@ -15,6 +15,7 @@ public:
     HRESULT SubmitLatest(int64_t pts_100ns,bool force_idr,bool repeat);
     bool EncoderIdle() const noexcept {return encoder_->Idle();}
     HRESULT Poll(EncodedAccessUnit& packet);
+    bool DirectCapture() const noexcept {return Cursorless()&&!encoder_->CopiesBorrowedSource();}
     bool Cursorless() const noexcept {return nr_capture_cursorless(capture_)!=0;}
     const EncoderSettings& Settings() const noexcept { return settings_; }
     const std::wstring& EncoderName() const noexcept { return encoder_->Name(); }

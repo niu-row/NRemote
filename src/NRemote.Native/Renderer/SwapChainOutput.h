@@ -7,12 +7,17 @@
 namespace nr {
 class SwapChainOutput final {
 public:
+    SwapChainOutput()=default;
+    ~SwapChainOutput(){if(latency_)CloseHandle(latency_);}
+    SwapChainOutput(const SwapChainOutput&)=delete;
+    SwapChainOutput& operator=(const SwapChainOutput&)=delete;
     HRESULT Initialize(ID3D11Device* device, HWND window,VideoCodec codec=VideoCodec::H264Main);
     static bool HdrWindow(HWND window) noexcept;
     HRESULT Render(const DecodedFrame& frame, const NrViewport& viewport, uint32_t fps);
 private:
     HRESULT Resize(uint32_t width, uint32_t height);
     HWND window_ = nullptr;
+    HANDLE latency_=nullptr;
     VideoCodec codec_=VideoCodec::H264Main;
     std::chrono::steady_clock::time_point last_check_{};
     ComPtr<ID3D11Device> device_;

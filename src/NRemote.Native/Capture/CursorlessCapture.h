@@ -9,7 +9,7 @@ class CursorlessCapture {
 public:
     static std::unique_ptr<CursorlessCapture> Open(ID3D11Device* device,HMONITOR monitor,UINT width,UINT height) noexcept;
     ~CursorlessCapture();
-    HRESULT Next(ID3D11Device* device,ID3D11DeviceContext* context,uint32_t timeout,
+    HRESULT Next(ID3D11Device* device,uint32_t timeout,
         Microsoft::WRL::ComPtr<ID3D11Texture2D>& output,NrFrame* info) noexcept;
 private:
     CursorlessCapture();

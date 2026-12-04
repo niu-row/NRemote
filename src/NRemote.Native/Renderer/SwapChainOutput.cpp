@@ -42,11 +42,17 @@ HRESULT SwapChainOutput::Resize(uint32_t w,uint32_t h) {
         desc.Width=w;desc.Height=h;desc.Format=IsHdr(codec_)?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count=1;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount=2;desc.Scaling=DXGI_SCALING_STRETCH;
-        desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+        desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+        desc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         NR_TRY(factory->CreateSwapChainForHwnd(device_.Get(),window_,&desc,nullptr,nullptr,&swap_chain_));
         factory->MakeWindowAssociation(window_,DXGI_MWA_NO_ALT_ENTER);
+        ComPtr<IDXGISwapChain2> swap2;
+        NR_TRY(swap_chain_.As(&swap2));
+        NR_TRY(swap2->SetMaximumFrameLatency(1));
+        latency_=swap2->GetFrameLatencyWaitableObject();
+        if(!latency_)return E_FAIL;
     } else {
-        NR_TRY(swap_chain_->ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,0));
+        NR_TRY(swap_chain_->ResizeBuffers(0,w,h,DXGI_FORMAT_UNKNOWN,DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT));
     }
     if(IsHdr(codec_)){
         ComPtr<IDXGISwapChain3> swap3;NR_TRY(swap_chain_.As(&swap3));
@@ -93,6 +99,9 @@ HRESULT SwapChainOutput::Render(const DecodedFrame& frame,const NrViewport& view
         dst={(static_cast<LONG>(w)-dw)/2,(static_cast<LONG>(h)-dh)/2,
              (static_cast<LONG>(w)+dw)/2,(static_cast<LONG>(h)+dh)/2};
     }
+    const auto ready=WaitForSingleObject(latency_,0);
+    if(ready==WAIT_TIMEOUT)return S_FALSE;
+    if(ready!=WAIT_OBJECT_0)return HRESULT_FROM_WIN32(GetLastError());
     ComPtr<ID3D11Texture2D> target;
     NR_TRY(swap_chain_->GetBuffer(0,IID_PPV_ARGS(&target)));
     NR_TRY(output_->Render(frame,target.Get(),&src,&dst));

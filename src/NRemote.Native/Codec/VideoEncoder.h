@@ -23,8 +23,9 @@ public:
     static HRESULT Create(ID3D11Device* device, const EncoderSettings& settings,
                           std::unique_ptr<VideoEncoder>& out);
     ~VideoEncoder();
-    HRESULT Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool force_idr,uint64_t source_revision=0);
+    HRESULT Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool force_idr,uint64_t source_revision=0,bool borrowed=false);
     HRESULT Poll(EncodedAccessUnit& packet);
+    bool CopiesBorrowedSource() const noexcept {return borrowed_copy_!=nullptr;}
     bool Idle() const noexcept {return pending_.Empty()&&have_output_==0;}
     const std::wstring& Name() const noexcept { return name_; }
     VideoEncoder(const VideoEncoder&) = delete;
@@ -34,7 +35,8 @@ private:
     VideoEncoder() = default;
     HRESULT Initialize(ID3D11Device* device, IMFActivate* activation, const EncoderSettings& settings);
     HRESULT PumpEvents();
-    HRESULT Convert(ID3D11Texture2D* bgra, ComPtr<ID3D11Texture2D>& nv12);
+    HRESULT Convert(ID3D11Texture2D* bgra, ComPtr<ID3D11Texture2D>& nv12,bool borrowed);
+    HRESULT ConvertBorrowedCopy(ID3D11Texture2D* source,ComPtr<ID3D11Texture2D>& result);
     HRESULT UpdateSequenceHeader();
     HRESULT ReadOutput(EncodedAccessUnit& packet);
 
@@ -46,7 +48,7 @@ private:
     ComPtr<ID3D11VideoContext> video_context_;
     ComPtr<ID3D11VideoProcessorEnumerator> vp_enum_;
     ComPtr<ID3D11VideoProcessor> processor_;
-    ComPtr<ID3D11Texture2D> converted_,input_texture_;
+    ComPtr<ID3D11Texture2D> converted_,input_texture_,borrowed_copy_;
     ComPtr<ID3D11VideoProcessorInputView> input_view_;
     uint64_t converted_revision_=0;
     bool can_reuse_conversion_=false;

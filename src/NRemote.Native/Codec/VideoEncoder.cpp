@@ -220,9 +220,27 @@ HRESULT VideoEncoder::PumpEvents() {
     return S_OK;
 }
 
-HRESULT VideoEncoder::Convert(ID3D11Texture2D* bgra, ComPtr<ID3D11Texture2D>& nv12) {
-    if (colour_)return colour_->Convert(bgra,nv12);
+HRESULT VideoEncoder::ConvertBorrowedCopy(ID3D11Texture2D* source,ComPtr<ID3D11Texture2D>& result){
+    // Some capture drivers do not expose a resource that can be bound
+    // directly as a video processor/shader input. Keep a single compatible
+    // fallback texture, and use it only after a genuine binding failure.
+    if(!borrowed_copy_){
+        D3D11_TEXTURE2D_DESC desc{};source->GetDesc(&desc);
+        desc.Usage=D3D11_USAGE_DEFAULT;desc.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+        desc.CPUAccessFlags=0;desc.MiscFlags=0;
+        NR_TRY(device_->CreateTexture2D(&desc,nullptr,&borrowed_copy_));
+    }
+    context_->CopyResource(borrowed_copy_.Get(),source);
+    return Convert(borrowed_copy_.Get(),result,false);
+}
+HRESULT VideoEncoder::Convert(ID3D11Texture2D* bgra, ComPtr<ID3D11Texture2D>& nv12,bool borrowed) {
     if (!bgra) return E_POINTER;
+    if(borrowed&&borrowed_copy_)return ConvertBorrowedCopy(bgra,nv12);
+    if(colour_){
+        auto hr=colour_->Convert(bgra,nv12,borrowed);
+        if(borrowed&&(hr==E_INVALIDARG||hr==DXGI_ERROR_UNSUPPORTED))return ConvertBorrowedCopy(bgra,nv12);
+        return hr;
+    }
     D3D11_TEXTURE2D_DESC input{};
     bgra->GetDesc(&input);
     if (input.Width != settings_.width || input.Height != settings_.height ||
@@ -236,22 +254,32 @@ HRESULT VideoEncoder::Convert(ID3D11Texture2D* bgra, ComPtr<ID3D11Texture2D>& nv
     NR_TRY(device_->CreateTexture2D(&desc, nullptr, &nv12));
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC iv{};
     iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-    if(input_texture_.Get()!=bgra||!input_view_){
-        ComPtr<ID3D11VideoProcessorInputView> view;
-        NR_TRY(video_device_->CreateVideoProcessorInputView(bgra,vp_enum_.Get(),&iv,&view));
-        input_texture_=bgra;input_view_=std::move(view);
+    ComPtr<ID3D11VideoProcessorInputView> transient;
+    ID3D11VideoProcessorInputView* source_view=nullptr;
+    if(borrowed){
+        const auto hr=video_device_->CreateVideoProcessorInputView(bgra,vp_enum_.Get(),&iv,&transient);
+        if(hr==E_INVALIDARG||hr==DXGI_ERROR_UNSUPPORTED)return ConvertBorrowedCopy(bgra,nv12);
+        NR_TRY(hr);
+        source_view=transient.Get();
+    }else{
+        if(input_texture_.Get()!=bgra||!input_view_){
+            ComPtr<ID3D11VideoProcessorInputView> view;
+            NR_TRY(video_device_->CreateVideoProcessorInputView(bgra,vp_enum_.Get(),&iv,&view));
+            input_texture_=bgra;input_view_=std::move(view);
+        }
+        source_view=input_view_.Get();
     }
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{};
     ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
     ComPtr<ID3D11VideoProcessorOutputView> out_view;
     NR_TRY(video_device_->CreateVideoProcessorOutputView(nv12.Get(), vp_enum_.Get(), &ov, &out_view));
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
-    stream.Enable = TRUE; stream.pInputSurface = input_view_.Get();
+    stream.Enable = TRUE; stream.pInputSurface = source_view;
     NR_TRY(video_context_->VideoProcessorBlt(processor_.Get(), out_view.Get(), 0, 1, &stream));
     return device_->GetDeviceRemovedReason();
 }
 
-HRESULT VideoEncoder::Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool force_idr,uint64_t source_revision) {
+HRESULT VideoEncoder::Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool force_idr,uint64_t source_revision,bool borrowed) {
     NR_TRY(PumpEvents());
     // Backpressure drops only unsubmitted source frames, never a coded reference frame.
     if(pending_.Stalled(EncoderWindow::Clock::now()))return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
@@ -260,7 +288,7 @@ HRESULT VideoEncoder::Submit(ID3D11Texture2D* bgra, int64_t pts_100ns, bool forc
     if(can_reuse_conversion_&&source_revision&&source_revision==converted_revision_&&converted_)
         nv12=converted_;
     else{
-        NR_TRY(Convert(bgra,nv12));
+        NR_TRY(Convert(bgra,nv12,borrowed));
         if(can_reuse_conversion_&&source_revision){converted_=nv12;converted_revision_=source_revision;}
         else{converted_.Reset();converted_revision_=0;}
     }

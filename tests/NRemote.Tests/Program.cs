@@ -196,8 +196,12 @@ if (args.Contains("--video-loopback"))
 if (args.Contains("--desktop-encode"))
 {
     var primary = displays.FirstOrDefault(d => d.Primary) ?? displays[0];
-    var result = await Task.Run(() => DesktopVideoProbe.Run(primary.Id, 60, 30000000));
-    Console.WriteLine($"Desktop GPU source: {result.Width}x{result.Height}, stage={result.Stage}, hr=0x{result.Error:X8}, GPU={result.Adapter}, encoder={result.Encoder}, encoded={result.FramesOut}, IDR={result.Keyframes}. No screen content saved or sent.");
+    foreach(var cursorless in new[]{false,true})
+    {
+        var result=await Task.Run(()=>DesktopVideoProbe.Run(primary.Id,60,30000000,cursorless));
+        Console.WriteLine($"Desktop GPU source: {result.Width}x{result.Height}, stage={result.Stage}, hr=0x{result.Error:X8}, GPU={result.Adapter}, encoder={result.Encoder}, encoded={result.FramesOut}, IDR={result.Keyframes}, requested cursorless={cursorless}, actual={result.Cursorless}, direct={result.DirectCapture}. No screen content saved or sent.");
+        Check(result.Error>=0&&result.FramesOut>=3&&result.Keyframes>0,"Desktop GPU source failed.");
+    }
 }
 
 if (args.Contains("--rtc-video"))

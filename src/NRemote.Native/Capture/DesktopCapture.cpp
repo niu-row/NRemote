@@ -256,7 +256,7 @@ NR_API int32_t nr_capture_next(NrCapture* capture, uint32_t timeout_ms, NrFrame*
     if (!capture || !info || timeout_ms > 1000) return E_INVALIDARG;
     *info = {};
     if(capture->clean){
-        auto hr=capture->clean->Next(capture->device.Get(),capture->context.Get(),timeout_ms,capture->texture,info);
+        auto hr=capture->clean->Next(capture->device.Get(),timeout_ms,capture->texture,info);
         if(hr==S_OK)info->rotation=uint32_t(capture->rotation);
         return hr;
     }

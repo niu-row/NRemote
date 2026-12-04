@@ -52,21 +52,26 @@ DesktopVideoSource::~DesktopVideoSource() {
 HRESULT DesktopVideoSource::CaptureLatest(uint32_t timeout,MediaTiming* timing) {
     const auto capture_start=MediaClock::now();
     NrFrame info{};
+    const bool borrowed=Cursorless();
+    // A WGC pool surface must not outlive its checked-out capture frame.
+    if(borrowed)frame_.Reset();
     HRESULT hr=nr_capture_next(capture_,fresh_?0:timeout,&info);
     if(FAILED(hr))return hr;
-    if(hr==S_OK) {
+    if(hr==S_OK){
         if(info.width!=settings_.width || info.height!=settings_.height ||
             (info.rotation!=DXGI_MODE_ROTATION_IDENTITY && info.rotation!=DXGI_MODE_ROTATION_UNSPECIFIED))
             return MF_E_TRANSFORM_STREAM_CHANGE;
+        ++revision_;fresh_=true;
+    }
+    if(hr==S_OK||borrowed){
         void* device=nullptr;void* texture=nullptr;
         NR_TRY(nr_capture_get_texture(capture_,&device,&texture));
         ComPtr<ID3D11Device> current;
         current.Attach(static_cast<ID3D11Device*>(device));
         frame_.Attach(static_cast<ID3D11Texture2D*>(texture));
         if(current.Get()!=device_.Get())return MF_E_TRANSFORM_STREAM_CHANGE;
-        ++revision_;fresh_=true;
-        if(timing)timing->Observe(MediaStage::Capture,capture_start);
     }
+    if(hr==S_OK&&timing)timing->Observe(MediaStage::Capture,capture_start);
     return hr;
 }
 
@@ -74,7 +79,7 @@ HRESULT DesktopVideoSource::SubmitLatest(int64_t pts_100ns,bool force_idr,bool r
     if(!fresh_&&!force_idr&&!repeat)return S_FALSE;
     // A rejected input does not discard the last captured image. Retry it
     // or replace it with a newer image as soon as the encoder has capacity.
-    const auto hr=encoder_->Submit(frame_.Get(),pts_100ns,force_idr,revision_);
+    const auto hr=encoder_->Submit(frame_.Get(),pts_100ns,force_idr,revision_,Cursorless());
     if(hr==S_OK)fresh_=false;
     return hr;
 }
@@ -84,7 +89,7 @@ HRESULT DesktopVideoSource::Poll(EncodedAccessUnit& packet) {
 }
 }
 
-NR_API int32_t nr_desktop_encode_probe(const wchar_t* display_id,uint32_t fps,uint32_t bitrate,NrDesktopEncodeProbe* result) {
+NR_API int32_t nr_desktop_encode_probe(const wchar_t* display_id,uint32_t fps,uint32_t bitrate,uint32_t cursorless,NrDesktopEncodeProbe* result) {
     if(!result)return E_POINTER;
     *result={};
     HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
@@ -95,7 +100,7 @@ NR_API int32_t nr_desktop_encode_probe(const wchar_t* display_id,uint32_t fps,ui
     try {
         std::unique_ptr<nr::DesktopVideoSource> source;
         result->stage=1;
-        HRESULT hr=nr::DesktopVideoSource::Create(display_id,fps,bitrate,source);
+        HRESULT hr=nr::DesktopVideoSource::Create(display_id,fps,bitrate,source,nr::VideoCodec::H264Main,cursorless!=0);
         if(FAILED(hr)){result->error=hr;return hr;}
         result->stage=2;
         result->width=source->Settings().width;result->height=source->Settings().height;
@@ -112,7 +117,11 @@ NR_API int32_t nr_desktop_encode_probe(const wchar_t* display_id,uint32_t fps,ui
                 if(packet.keyframe)++result->keyframes;
                 // Intentionally discard compressed desktop content; no disk/network output.
             }
-            if(result->frames_out>=3 && result->keyframes>0){result->stage=3;return S_OK;}
+            if(result->frames_out>=3 && result->keyframes>0){
+                result->cursorless=source->Cursorless()?1u:0u;
+                result->direct_capture=source->DirectCapture()?1u:0u;
+                result->stage=3;return S_OK;
+            }
             if(result->frames_in<8){
                 hr=source->CaptureLatest(1);
                 if(SUCCEEDED(hr))hr=source->SubmitLatest(10000000ll*result->frames_in/fps,result->frames_in==0,true);

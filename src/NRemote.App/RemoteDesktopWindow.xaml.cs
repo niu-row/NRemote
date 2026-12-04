@@ -445,7 +445,7 @@ public partial class RemoteDesktopWindow : Window
 
     private async Task SendAsync(InputBatch batch)
     {
-        try { await _session.SendInputAsync(batch, _lifetime.Token); }
+        try { await _session.QueueInputAsync(batch, _lifetime.Token); }
         catch (OperationCanceledException) when (_closing) { }
         catch (Exception ex)
         {

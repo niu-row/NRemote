@@ -21,6 +21,7 @@ using Microsoft::WRL::ComPtr;
 struct CursorlessCapture::Impl {
     GraphicsCaptureItem item{nullptr};
     Direct3D11CaptureFramePool pool{nullptr};
+    Direct3D11CaptureFrame held{nullptr};
     GraphicsCaptureSession session{nullptr};
     struct Wake {
         HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
@@ -35,6 +36,8 @@ struct CursorlessCapture::Impl {
         try{if(pool&&frame_subscribed)pool.FrameArrived(arrived);}catch(...){}
         try{if(item&&subscribed)item.Closed(closed);}catch(...){}
         try{if(session)session.Close();}catch(...){}
+        try{if(held)held.Close();}catch(...){}
+        held=nullptr;
         try{if(pool)pool.Close();}catch(...){}
         session=nullptr;pool=nullptr;item=nullptr;
         if(apartment)RoUninitialize();
@@ -62,8 +65,9 @@ std::unique_ptr<CursorlessCapture> CursorlessCapture::Open(ID3D11Device* device,
         winrt::com_ptr<::IInspectable> bridge;
         check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(),bridge.put()));
         auto d3d=bridge.as<IDirect3DDevice>();
-        // Two buffers suffice for a free-threaded latest-frame consumer.
-        p.pool=Direct3D11CaptureFramePool::CreateFreeThreaded(d3d,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
+        // One frame remains checked out while the encoder consumes its
+        // texture; the other two allow capture to continue and stay fresh.
+        p.pool=Direct3D11CaptureFramePool::CreateFreeThreaded(d3d,DirectXPixelFormat::B8G8R8A8UIntNormalized,3,size);
         p.session=p.pool.CreateCaptureSession(p.item);
         p.session.IsCursorCaptureEnabled(false);
         if(p.session.IsCursorCaptureEnabled())return {};
@@ -75,7 +79,7 @@ std::unique_ptr<CursorlessCapture> CursorlessCapture::Open(ID3D11Device* device,
         return capture;
     }catch(...){return {};}
 }
-HRESULT CursorlessCapture::Next(ID3D11Device* device,ID3D11DeviceContext* ctx,uint32_t timeout,
+HRESULT CursorlessCapture::Next(ID3D11Device* device,uint32_t timeout,
     ComPtr<ID3D11Texture2D>& output,NrFrame* info) noexcept {
     try{
         auto& p=*impl_;
@@ -104,13 +108,15 @@ HRESULT CursorlessCapture::Next(ID3D11Device* device,ID3D11DeviceContext* ctx,ui
         check_hresult(access->GetInterface(IID_PPV_ARGS(&source)));
         D3D11_TEXTURE2D_DESC d{};source->GetDesc(&d);
         if(d.Width!=p.width||d.Height!=p.height||d.Format!=DXGI_FORMAT_B8G8R8A8_UNORM)return DXGI_ERROR_ACCESS_LOST;
-        if(!output){
-            d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
-            d.CPUAccessFlags=0;d.MiscFlags=0;
-            check_hresult(device->CreateTexture2D(&d,nullptr,&output));
-        }
-        ctx->CopyResource(output.Get(),source.Get());
-        latest.Close();
+        // Retain the capture frame, not just its texture. The encoder
+        // submits GPU conversion on this same D3D device before the frame
+        // is returned to the pool. No application-owned full-frame copy.
+        // DesktopVideoSource drops its borrowed texture before Next(),
+        // and the encoder never caches views of a borrowed surface.
+        output.Reset();
+        if(p.held)p.held.Close();
+        p.held=std::move(latest);
+        output=std::move(source);
         info->width=p.width;info->height=p.height;info->accumulated_frames=1;
         return device->GetDeviceRemovedReason();
     }catch(const winrt::hresult_error& e){return e.code().value;}catch(...){return E_FAIL;}
