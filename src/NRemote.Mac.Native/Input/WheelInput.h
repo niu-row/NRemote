@@ -5,13 +5,12 @@
 #include <cstdint>
 
 namespace nr::mac {
-// High-resolution Windows wheel input: use AppKit's native line delta,
-// with 120 units per detent. Send fractional detents immediately; Windows
-// and the target application decide when/how far to scroll. No momentum
-// synthesis or sensitivity multiplier is applied.
+// Use the device's native scroll delta. Precision devices report points,
+// while ordinary mice report wheel steps. Do not scale the line equivalent
+// of a precision event or hold partial wheel detents in the viewer.
 class WheelInput final {
 public:
-    void Reset() noexcept { remainder_=0; precise_=false; }
+    void Reset() noexcept { horizontal_=false; }
 
     int32_t Consume(NSEvent* event) noexcept {
         const auto phase=event.phase;
@@ -19,24 +18,20 @@ public:
             (phase&(NSEventPhaseEnded|NSEventPhaseCancelled|NSEventPhaseMayBegin))){
             Reset();return 0;
         }
-        const bool precise=event.hasPreciseScrollingDeltas;
-        if(precise!=precise_||(phase&NSEventPhaseBegan))remainder_=0;
-        precise_=precise;
-        // deltaY exposes AppKit's line-based equivalent even for precision
-        // devices; scrollingDeltaY for these devices is measured in points.
-        const double lines=precise?event.deltaY:event.scrollingDeltaY;
-        if(!std::isfinite(lines)){Reset();return 0;}
-        if(lines==0)return 0;
-        // The Windows protocol permits nonzero deltas smaller than 120.
-        // Quantize only to an integer wire unit, preserving the tiny
-        // rounding error; never hold a whole partial detent in the viewer.
-        const double total=std::clamp(lines*120.0+remainder_,-1200.0,1200.0);
-        const auto units=static_cast<int32_t>(std::round(total));
-        remainder_=total-units;
-        return units;
+        if(phase&NSEventPhaseBegan)Reset();
+        const double dx=event.scrollingDeltaX,dy=event.scrollingDeltaY;
+        if(!std::isfinite(dx)||!std::isfinite(dy)){Reset();return 0;}
+        const double x=std::ceil(dx);
+        const double y=dy<0?std::floor(dy):std::ceil(dy);
+        // Resolve the dominant direction using the rounded deltas; retain
+        // the last direction on ties. The current protocol is vertical-only.
+        if(std::abs(x)>std::abs(y))horizontal_=true;
+        else if(std::abs(y)>std::abs(x))horizontal_=false;
+        if(horizontal_)return 0;
+        const double unit=event.hasPreciseScrollingDeltas?2.0:120.0;
+        return static_cast<int32_t>(std::clamp(y*unit,-1200.0,1200.0));
     }
 private:
-    double remainder_=0;
-    bool precise_=false;
+    bool horizontal_=false;
 };
 }

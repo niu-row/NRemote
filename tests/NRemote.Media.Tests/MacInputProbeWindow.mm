@@ -340,8 +340,8 @@ extern "C" __attribute__((visibility("default"))) int nr_probe_viewer_vsync(NrMa
 static bool verifyWheelInput(){
     nr::mac::WheelInput wheel;
     // Synthesize events in memory, never post to the OS input queue.
-    auto send=[&](CGScrollEventUnit unit,int32_t amount,int64_t phase=0,int64_t momentum=0){
-        auto raw=CGEventCreateScrollWheelEvent2(nullptr,unit,1,amount,0,0);
+    auto send=[&](CGScrollEventUnit unit,int32_t amount,int64_t phase=0,int64_t momentum=0,int32_t horizontal=0){
+        auto raw=CGEventCreateScrollWheelEvent2(nullptr,unit,2,amount,horizontal,0);
         if(!raw)return INT32_MIN;
         CGEventSetIntegerValueField(raw,kCGScrollWheelEventScrollPhase,phase);
         CGEventSetIntegerValueField(raw,kCGScrollWheelEventMomentumPhase,momentum);
@@ -351,26 +351,25 @@ static bool verifyWheelInput(){
     };
     if(send(kCGScrollEventUnitLine,1)!=120||send(kCGScrollEventUnitLine,-2)!=-240||
         send(kCGScrollEventUnitLine,30)!=1200)return false;
-    // Every small active movement is delivered immediately, not only
-    // once the combined gesture crosses a complete 120-unit detent.
-    if(send(kCGScrollEventUnitPixel,1,kCGScrollPhaseBegan)!=12||
-        send(kCGScrollEventUnitPixel,3,kCGScrollPhaseChanged)!=36||
-        send(kCGScrollEventUnitPixel,6,kCGScrollPhaseChanged)!=72||
+    // Precision events use native point deltas, not their accelerated line
+    // equivalent. Small active movements must be sent without accumulation.
+    if(send(kCGScrollEventUnitPixel,1,kCGScrollPhaseBegan)!=2||
+        send(kCGScrollEventUnitPixel,3,kCGScrollPhaseChanged)!=6||
+        send(kCGScrollEventUnitPixel,-6,kCGScrollPhaseChanged)!=-12||
         send(kCGScrollEventUnitPixel,80,kCGScrollPhaseEnded)!=0)return false;
     for(int64_t phase:{kCGMomentumScrollPhaseBegin,kCGMomentumScrollPhaseContinue,kCGMomentumScrollPhaseEnd})
         if(send(kCGScrollEventUnitPixel,80,0,phase)!=0)return false;
-    // Separate short gestures must deliver their movement too.
-    for(int i=0;i<5;++i){
-        if(send(kCGScrollEventUnitPixel,2,kCGScrollPhaseBegan)!=24||
-            send(kCGScrollEventUnitPixel,0,kCGScrollPhaseEnded)!=0)return false;
-    }
-    if(send(kCGScrollEventUnitPixel,-1,kCGScrollPhaseBegan)!=-12||
-        send(kCGScrollEventUnitPixel,1,kCGScrollPhaseChanged)!=12||
-        send(kCGScrollEventUnitPixel,20,kCGScrollPhaseCancelled)!=0)return false;
-    // Switching devices preserves ordinary 120-unit wheel steps.
+    // Ignore minor vertical drift when a gesture is primarily horizontal.
+    if(send(kCGScrollEventUnitPixel,2,kCGScrollPhaseBegan,0,10)!=0||
+        send(kCGScrollEventUnitPixel,3,kCGScrollPhaseChanged,0,3)!=0||
+        send(kCGScrollEventUnitPixel,-5,kCGScrollPhaseChanged,0,1)!=-10||
+        send(kCGScrollEventUnitPixel,2,kCGScrollPhaseChanged,0,2)!=4||
+        send(kCGScrollEventUnitPixel,80,kCGScrollPhaseCancelled)!=0)return false;
+    if(send(kCGScrollEventUnitPixel,1,kCGScrollPhaseBegan)!=2||
+        send(kCGScrollEventUnitPixel,0,kCGScrollPhaseEnded)!=0||
+        send(kCGScrollEventUnitPixel,-1,kCGScrollPhaseBegan)!=-2)return false;
     wheel.Reset();
-    return send(kCGScrollEventUnitPixel,1,kCGScrollPhaseBegan)==12&&
-        send(kCGScrollEventUnitLine,-1)==-120;
+    return send(kCGScrollEventUnitLine,-1)==-120;
 }
 static int moves=0,releases=0;
 static void viewer_event(int32_t kind,int32_t,int32_t,uint32_t,int32_t,const NrMacViewport*){
@@ -433,7 +432,7 @@ int main(int argc,char** argv){
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         if(!verifyWheelInput()){fprintf(stderr,"Wheel input probe failed.\n");return 1;}
-        puts("PASS immediate high-resolution wheel deltas, ordinary detents, short gestures, direction changes and momentum suppression.");
+        puts("PASS device-specific wheel scaling, dominant-axis selection, short gestures and momentum suppression.");
         // Hidden, never orders front, activates, captures a screen, or
         // posts an input event to the user's running remote application.
         auto v=nr_create_video_view("NRemote fullscreen layout verification",viewer_event);

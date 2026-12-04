@@ -208,7 +208,7 @@ void nr::ui::SetLowLatencyPresentation(bool enabled){
     if(!_owner||!_owner->input||_pan||![self eventOverSurface:e]){
         _wheel.Reset();return;
     }
-    // Do not retain wheel rounding state in letterboxing or a raster that
+    // Do not retain scroll direction state in letterboxing or a raster that
     // has not been presented, including while a media generation changes.
     const auto p=[self pixel:e];
     NrMacViewport raster{};
