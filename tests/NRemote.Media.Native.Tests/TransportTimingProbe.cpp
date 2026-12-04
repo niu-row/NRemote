@@ -2,6 +2,7 @@
 #include "../../src/NRemote.Media/Timing/FramePacer.h"
 #include "../../src/NRemote.Media/Timing/EncoderWindow.h"
 #include "../../src/NRemote.Media/Codec/VideoBitstream.h"
+#include "../../src/NRemote.Media/Transport/VideoRtpAssembly.h"
 #include <cstdio>
 using namespace std::chrono_literals;
 constexpr bool VerifyTimeline(){
@@ -22,6 +23,75 @@ constexpr bool VerifyTimeline(){
     return true;
 }
 static_assert(VerifyTimeline());
+static bool VerifyVideoAssembly(){
+    using namespace nr;
+    const auto start=VideoRtpAssembly::Clock::time_point{};
+    VideoRtpAssembly assembly(VideoCodec::H264Main);
+    std::vector<VideoBytes> frames;
+    unsigned losses=0;
+    auto emit=[&](VideoBytes bytes,uint32_t){frames.push_back(std::move(bytes));};
+    auto loss=[&]{++losses;};
+    const uint8_t first[]={0x7c,0x85,0x11,0x22};
+    const uint8_t middle[]={0x7c,0x05,0x33};
+    const uint8_t end[]={0x7c,0x45,0x44};
+    auto push=[&](uint16_t seq,uint32_t ts,bool marker,std::span<const uint8_t> payload,auto now){
+        assembly.Push({seq,ts,17,marker,payload},now,emit,loss);
+    };
+    // Marker can arrive first. The missing middle fragment is requested
+    // and the complete FU is emitted immediately after repair, across wrap.
+    push(65534,100,false,first,start);
+    push(0,100,true,end,start+1ms);
+    auto feedback=assembly.Missing(start+1ms);
+    if(feedback.count!=1||feedback.ranges[0].pid!=65535||feedback.ranges[0].blp||!frames.empty()||losses)return false;
+    if(assembly.Missing(start+2ms).count)return false;
+    push(65535,100,false,middle,start+3ms);
+    const uint8_t expected[]={0,0,0,1,0x65,0x11,0x22,0x33,0x44};
+    if(frames.size()!=1||frames[0].size()!=sizeof(expected)||std::memcmp(frames[0].data(),expected,sizeof(expected))||losses)return false;
+    push(0,100,true,end,start+4ms);
+    if(frames.size()!=1||losses)return false;
+    // Incomplete reference picture never escapes the assembler.
+    push(1,200,false,first,start+5ms);
+    push(3,200,true,end,start+6ms);
+    assembly.Expire(start+32ms,loss);
+    if(frames.size()!=1||losses!=1)return false;
+    push(2,200,false,middle,start+33ms);
+    const uint8_t single[]={0x61,0x55};
+    push(4,300,true,single,start+34ms);
+    if(frames.size()!=2||losses!=1)return false;
+    push(5,400,false,first,start+35ms);
+    push(6,500,true,single,start+36ms);
+    if(frames.size()!=3||losses!=2)return false;
+    // A marker on an unterminated FU must discard that timestamp.
+    push(7,600,true,first,start+37ms);
+    if(frames.size()!=3||losses!=3)return false;
+    push(8,600,true,single,start+38ms);
+    if(frames.size()!=3)return false;
+    // HEVC AP and FU use complete two-byte NAL headers.
+    VideoRtpAssembly hevc(VideoCodec::HevcMain);
+    const uint8_t ap[]={96,1,0,3,64,1,9,0,3,66,1,8};
+    const uint8_t hstart[]={98,1,0x93,7,6};
+    const uint8_t hend[]={98,1,0x53,5};
+    hevc.Push({1,0xfffffff0u,18,false,ap},start,emit,loss);
+    hevc.Push({2,0xfffffff0u,18,false,hstart},start,emit,loss);
+    hevc.Push({3,0xfffffff0u,18,true,hend},start,emit,loss);
+    if(frames.size()!=4||!InspectAccessUnit(VideoCodec::HevcMain,frames.back()).keyframe||losses!=3)return false;
+    const uint8_t hsingle[]={2,1,4};
+    hevc.Push({4,20,18,true,hsingle},start+1ms,emit,loss);
+    if(frames.size()!=5||losses!=3)return false;
+    // Explicit packet bound and a missing-frame deadline without a successor.
+    hevc.Push({5,40,18,false,hstart},start+2ms,emit,loss);
+    hevc.Push({uint16_t(6+VideoRtpAssembly::ReorderWindow),40,18,true,hend},start+3ms,emit,loss);
+    if(losses!=4||frames.size()!=5)return false;
+    hevc.Push({uint16_t(7+VideoRtpAssembly::ReorderWindow),60,18,false,hstart},start+4ms,emit,loss);
+    hevc.Expire(start+255ms,loss);
+    if(losses!=5||frames.size()!=5)return false;
+    // RTP CSRC, extension and padding parsing is length-checked.
+    const uint8_t packet[]={0xb1,0xe6,0xff,0xff,0,0,0,1,0,0,0,17,0,0,0,9,0xbe,0xde,0,1,0,0,0,0,0x61,0x55,0,2};
+    VideoRtpPacket parsed;
+    if(!ParseVideoRtp(packet,102,parsed)||parsed.sequence!=65535||!parsed.marker||parsed.payload.size()!=2||parsed.payload[0]!=0x61)return false;
+    if(ParseVideoRtp(std::span(packet).first(19),102,parsed)||ParseVideoRtp(packet,103,parsed))return false;
+    return true;
+}
 int main(){
     nr::KeyframeFeedback feedback;
     auto start=nr::KeyframeFeedback::Clock::time_point{};
@@ -54,5 +124,6 @@ int main(){
     if(!window.Full()||window.Stalled(start+1s)||!window.Stalled(start+2s))return 11;
     window.CompleteThrough(1);if(window.Full()||window.Empty())return 12;
     window.CompleteThrough(2);if(!window.Empty())return 13;
-    std::puts("PASS multi-wrap RTP timeline, bounded keyframe feedback, freshness-first frame pacing, bounded encoder window and NAL inspection.");
+    if(!VerifyVideoAssembly())return 14;
+    std::puts("PASS RTP timestamp/sequence wrap, bounded reordering and NACK, strict complete access units, cadence and encoder windows.");
 }

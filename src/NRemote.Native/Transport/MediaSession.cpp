@@ -181,15 +181,30 @@ void view_worker(NrMedia& session,HWND window,std::promise<HRESULT> init) noexce
         nr::SwapChainOutput output;
         hr=output.Initialize(device.Get(),window,settings.codec);
         if(FAILED(hr)){finish(hr);return;}
+        auto wake=std::shared_ptr<void>(CreateEventW(nullptr,FALSE,FALSE,nullptr),
+            [](void* event){if(event)CloseHandle(event);});
+        if(!wake){finish(HRESULT_FROM_WIN32(GetLastError()));return;}
+        session.peer->SetReceiveWake([wake]{SetEvent(wake.get());});
+        struct Unbind{
+            nr::RtcPeer& peer;
+            ~Unbind(){peer.SetReceiveWake({});}
+        } unbind{*session.peer};
         init.set_value(S_OK);announced=true;
         hr=await_peer(session);
         if(FAILED(hr)){if(!session.stop)finish(hr);return;}
         session.peer->RequestKeyframe();
         auto last_open=std::chrono::steady_clock::now();
         auto last_reset=last_open-10s;
+        nr::DecodedFrame pending;
+        nr::MediaClock::time_point decoded_at{};
+        auto clear_pending=[&]{
+            if(pending.texture)session.timing.Superseded();
+            pending={};decoded_at={};
+        };
         auto reset_decoder=[&]() -> HRESULT {
             if(std::chrono::steady_clock::now()-last_reset<1s)return MF_E_INVALID_STREAM_DATA;
             last_reset=std::chrono::steady_clock::now();
+            clear_pending();
             session.peer->ResetReceive();
             decoder.reset();
             return nr::VideoDecoder::Create(device.Get(),settings,decoder);
@@ -197,45 +212,62 @@ void view_worker(NrMedia& session,HWND window,std::promise<HRESULT> init) noexce
         while(session.Running() && IsWindow(window)) {
             if(session.peer->IsOpen())last_open=std::chrono::steady_clock::now();
             else if(std::chrono::steady_clock::now()-last_open>5s){finish(ConnectionLost);return;}
-            nr::EncodedAccessUnit packet;
-            if(!session.peer->Receive(packet,20ms))continue;
-            session.timing.Observe(nr::MediaStage::ReceiveQueue,packet.received_at);
-            const auto decode_start=nr::MediaClock::now();
-            auto drain=[&]() -> HRESULT {
-                for(unsigned i=0;i<12;++i){
-                    session.failure_stage=2;
-                    nr::DecodedFrame frame;
-                    HRESULT decoded=decoder->Poll(frame);
-                    if(decoded==S_FALSE)return S_OK;
-                    if(FAILED(decoded))return decoded;
-                    session.failure_stage=3;
-                    if(frame.width!=settings.width || frame.height!=settings.height)
-                        return MF_E_INVALIDMEDIATYPE;
-                    NrViewport view{};
-                    {std::lock_guard lock(session.view_mutex);view=session.viewport;}
-                    session.failure_stage=4;
-                    const auto present_start=nr::MediaClock::now();
-                    auto rendered=output.Render(frame,view,settings.fps);
-                    if(rendered==S_OK)session.timing.Observe(nr::MediaStage::Present,present_start);
-                    if(FAILED(rendered))return rendered;
-                    if(rendered==S_OK)++session.processed;
+            // Decode every reference in order, but retain only the freshest
+            // decoded image. If the display is busy, a later frame replaces
+            // that image; the last update is never thrown away just because
+            // the preceding swap-chain presentation is still outstanding.
+            for(unsigned received=0;received<6;++received){
+                nr::EncodedAccessUnit packet;
+                if(!session.peer->Receive(packet,0ms))break;
+                session.timing.Observe(nr::MediaStage::ReceiveQueue,packet.received_at);
+                const auto decode_start=nr::MediaClock::now();
+                auto drain=[&]() -> HRESULT {
+                    for(unsigned i=0;i<12;++i){
+                        session.failure_stage=2;
+                        nr::DecodedFrame frame;
+                        const auto decoded=decoder->Poll(frame);
+                        if(decoded==S_FALSE)return S_OK;
+                        if(FAILED(decoded))return decoded;
+                        session.failure_stage=3;
+                        if(frame.width!=settings.width||frame.height!=settings.height)return MF_E_INVALIDMEDIATYPE;
+                        if(pending.texture)session.timing.Superseded();
+                        pending=std::move(frame);decoded_at=nr::MediaClock::now();
+                    }
+                    return S_OK;
+                };
+                session.failure_stage=1;
+                hr=decoder->Submit(packet);
+                if(hr==S_FALSE){
+                    hr=drain();
+                    if(SUCCEEDED(hr))hr=decoder->Submit(packet);
                 }
-                return S_OK;
-            };
-            session.failure_stage=1;
-            hr=decoder->Submit(packet);
-            session.timing.Observe(nr::MediaStage::Decode,decode_start);
-            if(hr==S_FALSE){
-                hr=drain();
-                if(SUCCEEDED(hr))hr=decoder->Submit(packet);
+                if(hr==S_OK)hr=drain();
+                session.timing.Observe(nr::MediaStage::Decode,decode_start);
+                if(hr!=S_OK){
+                    const auto original=hr;session.last_error=original;
+                    hr=reset_decoder();
+                    if(FAILED(hr)){finish(FAILED(original)?original:hr);return;}
+                    break;
+                }
             }
-            if(hr==S_OK)hr=drain();
-            if(hr!=S_OK){
-                const auto original=hr;
-                session.last_error=original;
-                hr=reset_decoder();
-                if(FAILED(hr)){finish(FAILED(original)?original:hr);return;}
+            if(pending.texture){
+                NrViewport view{};
+                {std::lock_guard lock(session.view_mutex);view=session.viewport;}
+                session.failure_stage=4;
+                const auto present_start=nr::MediaClock::now();
+                hr=output.Render(pending,view,settings.fps);
+                if(FAILED(hr)){finish(hr);return;}
+                if(hr==S_OK){
+                    session.timing.Observe(nr::MediaStage::DisplayQueue,decoded_at,present_start);
+                    session.timing.Observe(nr::MediaStage::Present,present_start);
+                    ++session.processed;pending={};decoded_at={};
+                }else if(!output.PendingPresentation())clear_pending();
             }
+            HANDLE handles[]{wake.get(),pending.texture?output.PendingPresentation():nullptr};
+            const DWORD count=handles[1]?2u:1u;
+            const auto ready=WaitForMultipleObjects(count,handles,FALSE,20);
+            if(ready==WAIT_OBJECT_0+1&&count==2)output.PresentationReady();
+            else if(ready==WAIT_FAILED){finish(HRESULT_FROM_WIN32(GetLastError()));return;}
         }
         if(!session.stop)finish(ConnectionLost);
     }catch(const std::bad_alloc&){finish(E_OUTOFMEMORY);}

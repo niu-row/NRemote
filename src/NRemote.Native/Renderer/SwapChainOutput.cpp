@@ -65,6 +65,7 @@ HRESULT SwapChainOutput::Resize(uint32_t w,uint32_t h) {
 }
 
 HRESULT SwapChainOutput::Render(const DecodedFrame& frame,const NrViewport& view,uint32_t fps) {
+    blocked_=false;
     if(frame.codec!=codec_)return E_INVALIDARG;
     if(IsHdr(codec_)){
         auto now=std::chrono::steady_clock::now();
@@ -99,14 +100,18 @@ HRESULT SwapChainOutput::Render(const DecodedFrame& frame,const NrViewport& view
         dst={(static_cast<LONG>(w)-dw)/2,(static_cast<LONG>(h)-dh)/2,
              (static_cast<LONG>(w)+dw)/2,(static_cast<LONG>(h)+dh)/2};
     }
-    const auto ready=WaitForSingleObject(latency_,0);
-    if(ready==WAIT_TIMEOUT)return S_FALSE;
-    if(ready!=WAIT_OBJECT_0)return HRESULT_FROM_WIN32(GetLastError());
+    if(!permit_){
+        const auto ready=WaitForSingleObject(latency_,0);
+        if(ready==WAIT_TIMEOUT){blocked_=true;return S_FALSE;}
+        if(ready!=WAIT_OBJECT_0)return HRESULT_FROM_WIN32(GetLastError());
+        permit_=true;
+    }
     ComPtr<ID3D11Texture2D> target;
     NR_TRY(swap_chain_->GetBuffer(0,IID_PPV_ARGS(&target)));
     NR_TRY(output_->Render(frame,target.Get(),&src,&dst));
     target.Reset();
     HRESULT hr=swap_chain_->Present(0,0);
+    permit_=false;
     return hr==DXGI_STATUS_OCCLUDED?S_FALSE:hr;
 }
 }

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <random>
+#include <rtc/rtp.hpp>
 
 using namespace std::chrono_literals;
 
@@ -11,12 +12,23 @@ namespace nr {
 namespace {
 constexpr uint8_t Payload = 102, AudioPayload=111;
 constexpr size_t MaxSdp = 64 * 1024;
-constexpr size_t MaxFrame = 16 * 1024 * 1024;
+constexpr size_t MaxFrame = MaxAccessUnit;
 constexpr size_t MaxQueueBytes = 24 * 1024 * 1024;
 constexpr size_t MaxQueueFrames = 6;
 constexpr auto MaxQueueAge = 100ms;
 constexpr auto H264Profile = "profile-level-id=4d0034;packetization-mode=1;level-asymmetry-allowed=1";
 
+class VideoPacketHandler final:public rtc::MediaHandler{
+public:
+    using Callback=std::function<void(rtc::message_vector&,const rtc::message_callback&)>;
+    explicit VideoPacketHandler(Callback callback):callback_(std::move(callback)){}
+    void incoming(rtc::message_vector& messages,const rtc::message_callback& send) override{
+        callback_(messages,send);
+        messages.clear();
+    }
+private:
+    Callback callback_;
+};
 const char* HevcProfile(VideoCodec codec) noexcept {
     switch(codec){
         case VideoCodec::Hevc444: return "profile-id=4;tier-flag=0;level-id=186";
@@ -42,7 +54,7 @@ bool IsIpv4(const std::string& address) {
 }
 
 RtcPeer::RtcPeer(bool sender, std::string local, std::string remote,bool audio,VideoCodec codec) :
-    sender_(sender),audio_(audio),codec_(codec), local_address_(std::move(local)), remote_address_(std::move(remote)) {
+    sender_(sender),audio_(audio),codec_(codec), local_address_(std::move(local)), remote_address_(std::move(remote)),assembly_(codec) {
     if(!ValidCodec(codec_))throw std::invalid_argument("Unsupported video codec.");
     if (!IsIpv4(local_address_) || !IsIpv4(remote_address_))
         throw std::invalid_argument("Media requires the authenticated IPv4 endpoints.");
@@ -146,17 +158,17 @@ void RtcPeer::AttachReceiver(const std::shared_ptr<rtc::Track>& track) {
         if(audio_track_&&audio_track_!=track){failed_=true;return;}
         audio_track_=track;return;
     }
-    std::shared_ptr<rtc::MediaHandler> receiving;
-    if(IsHevc(codec_))receiving=std::make_shared<rtc::H265RtpDepacketizer>(rtc::NalUnit::Separator::LongStartSequence);
-    else receiving=std::make_shared<rtc::H264RtpDepacketizer>(rtc::NalUnit::Separator::LongStartSequence);
+    // Incoming handlers run from tail to head, so RTCP still receives the
+    // original RTP headers before bounded video assembly consumes them.
+    auto receiving=std::make_shared<VideoPacketHandler>(
+        [weak](rtc::message_vector& messages,const rtc::message_callback& send){
+            if(auto self=weak.lock()){
+                try{self->OnVideoPackets(messages,send);}
+                catch(...){self->failed_=true;self->cv_.notify_all();}
+            }
+        });
     receiving->addToChain(std::make_shared<rtc::RtcpReceivingSession>());
     track->setMediaHandler(receiving);
-    track->onFrame([weak](rtc::binary bytes,rtc::FrameInfo info) {
-        if(auto self=weak.lock()) {
-            try { self->OnFrame(std::move(bytes),info); }
-            catch (...) { self->failed_.store(true); self->cv_.notify_all(); }
-        }
-    });
     track->onOpen([weak] { if(auto self=weak.lock())self->cv_.notify_all(); });
     std::lock_guard lock(mutex_);
     if(closed_)return;
@@ -279,8 +291,46 @@ bool RtcPeer::Send(EncodedAccessUnit&& packet) {
     return true;
 }
 
-void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
-    if(closed_ || sender_ || info.payloadType!=Payload || data.empty() || data.size()>MaxFrame) { ++drops_;return; }
+void RtcPeer::LoseVideoChain(){
+    std::lock_guard lock(mutex_);
+    drops_+=1+frames_queue_.size();
+    frames_queue_.clear();queued_bytes_=0;waiting_for_idr_=true;
+}
+void RtcPeer::OnVideoPackets(rtc::message_vector& messages,const rtc::message_callback& send){
+    if(closed_||sender_||failed_)return;
+    bool lost=false;
+    VideoRtpAssembly::Feedback feedback;
+    {
+        std::lock_guard lock(assembly_mutex_);
+        const auto now=VideoRtpAssembly::Clock::now();
+        for(const auto& message:messages){
+            if(message->type!=rtc::Message::Binary)continue;
+            VideoRtpPacket packet;
+            if(!ParseVideoRtp({reinterpret_cast<const uint8_t*>(message->data()),message->size()},Payload,packet))continue;
+            assembly_.Push(packet,now,
+                [this](VideoBytes frame,uint32_t timestamp){OnFrame(std::move(frame),timestamp);},
+                [&]{LoseVideoChain();lost=true;});
+        }
+        feedback=assembly_.Missing(now);
+    }
+    // Ask for at most four compact PID/BLP fields. Out-of-order packets
+    // within the short window can be repaired without a full IDR.
+    if(feedback.count){
+        try{
+            auto message=rtc::make_message(rtc::RtcpNack::Size(static_cast<unsigned>(feedback.count)),rtc::Message::Control);
+            auto nack=reinterpret_cast<rtc::RtcpNack*>(message->data());
+            nack->preparePacket(feedback.ssrc,static_cast<unsigned>(feedback.count));
+            for(size_t i=0;i<feedback.count;++i){
+                nack->parts[i].setPid(feedback.ranges[i].pid);
+                nack->parts[i].setBlp(feedback.ranges[i].blp);
+            }
+            send(std::move(message));
+        }catch(...){}
+    }
+    if(lost)RequestKeyframe();
+}
+void RtcPeer::OnFrame(VideoBytes data,uint32_t timestamp) {
+    if(closed_ || sender_ || data.empty() || data.size()>MaxFrame) { ++drops_;return; }
     EncodedAccessUnit packet;
     packet.received_at=std::chrono::steady_clock::now();
     const auto size=data.size();
@@ -291,7 +341,7 @@ void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
     {
         std::lock_guard lock(mutex_);
         if(closed_)return;
-        packet.pts_100ns=timeline_.To100ns(info.timestamp);
+        packet.pts_100ns=timeline_.To100ns(timestamp);
         if(frames_queue_.size()>=MaxQueueFrames || queued_bytes_+size>MaxQueueBytes ||
             (!frames_queue_.empty()&&std::chrono::steady_clock::now()-frames_queue_.front().received_at>MaxQueueAge)) {
             drops_+=frames_queue_.size();frames_queue_.clear();queued_bytes_=0;waiting_for_idr_=true;
@@ -304,13 +354,27 @@ void RtcPeer::OnFrame(rtc::binary data,rtc::FrameInfo info) {
             queued_bytes_+=size;
             frames_queue_.push_back(std::move(packet));
             ++frames_;bytes_+=size;
+            if(receive_wake_)receive_wake_();
         }
     }
     cv_.notify_all();
     if(request)RequestKeyframe();
 }
 
+void RtcPeer::SetReceiveWake(std::function<void()> wake){
+    std::lock_guard lock(mutex_);
+    receive_wake_=std::move(wake);
+    if(receive_wake_&&!frames_queue_.empty())receive_wake_();
+}
 bool RtcPeer::Receive(EncodedAccessUnit& packet,std::chrono::milliseconds timeout) {
+    // Also expire a final missing fragment when no more network packets
+    // arrive. Never acquire the assembly gate while holding mutex_.
+    bool lost=false;
+    {
+        std::lock_guard lock(assembly_mutex_);
+        assembly_.Expire(VideoRtpAssembly::Clock::now(),[&]{LoseVideoChain();lost=true;});
+    }
+    if(lost)RequestKeyframe();
     std::unique_lock lock(mutex_);
     cv_.wait_for(lock,timeout,[&]{return !frames_queue_.empty() || closed_ || failed_;});
     if(closed_||failed_)return false;
@@ -357,6 +421,7 @@ void RtcPeer::Close() noexcept {
         std::lock_guard lock(mutex_);
         video=std::move(track_);audio=std::move(audio_track_);
         frames_queue_.clear();queued_bytes_=0;audio_queue_.clear();
+        if(receive_wake_)receive_wake_();
     }
     cv_.notify_all();
     // A failure in one track must not prevent the other track or transport

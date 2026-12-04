@@ -1,9 +1,7 @@
 #pragma once
 #include <rtc/rtc.hpp>
 #include <rtc/h264rtppacketizer.hpp>
-#include <rtc/h264rtpdepacketizer.hpp>
 #include <rtc/h265rtppacketizer.hpp>
-#include <rtc/h265rtpdepacketizer.hpp>
 #include <rtc/rtcpsrreporter.hpp>
 #include <rtc/rtcpreceivingsession.hpp>
 #include <rtc/rtcpnackresponder.hpp>
@@ -11,6 +9,7 @@
 #include "../Codec/VideoTypes.h"
 #include "../Audio/AudioStream.h"
 #include "../Timing/RtpTimeline.h"
+#include "VideoRtpAssembly.h"
 #include <rtc/rtppacketizer.hpp>
 #include <rtc/rtpdepacketizer.hpp>
 #include <atomic>
@@ -39,6 +38,8 @@ public:
     uint64_t AudioDrops()const noexcept{return audio_drops_.load();}
     bool Send(EncodedAccessUnit&& packet);
     bool Receive(EncodedAccessUnit& packet, std::chrono::milliseconds timeout);
+    // The notifier only signals a native event; it must not call back into RtcPeer.
+    void SetReceiveWake(std::function<void()> wake);
     bool TakeKeyframeRequest() noexcept { return keyframe_requested_.exchange(false); }
     void RequestKeyframe();
     void ResetReceive();
@@ -51,7 +52,9 @@ private:
     RtcPeer(bool sender, std::string local, std::string remote,bool audio,VideoCodec codec);
     void Initialize();
     void AttachReceiver(const std::shared_ptr<rtc::Track>& track);
-    void OnFrame(rtc::binary data, rtc::FrameInfo info);
+    void OnFrame(VideoBytes data,uint32_t timestamp);
+    void OnVideoPackets(rtc::message_vector& messages,const rtc::message_callback& send);
+    void LoseVideoChain();
     rtc::Description RestrictedDescription(const std::string& sdp, rtc::Description::Type type,
         const std::string& address);
     std::shared_ptr<rtc::Track> Track() const;
@@ -66,11 +69,14 @@ private:
     std::deque<AudioPacket> audio_queue_;
     std::atomic<uint64_t> audio_drops_{0};
     std::deque<EncodedAccessUnit> frames_queue_;
+    std::function<void()> receive_wake_;
     size_t queued_bytes_ = 0;
     bool waiting_for_idr_ = true;
     bool remote_set_ = false;
     bool local_started_ = false;
     RtpTimeline timeline_;
+    std::mutex assembly_mutex_;
+    VideoRtpAssembly assembly_;
     KeyframeFeedback keyframe_feedback_;
     std::atomic<bool> keyframe_requested_{true}, closed_{false}, failed_{false};
     std::atomic<uint64_t> frames_{0}, bytes_{0}, drops_{0};

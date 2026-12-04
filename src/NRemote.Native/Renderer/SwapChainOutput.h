@@ -13,11 +13,14 @@ public:
     SwapChainOutput& operator=(const SwapChainOutput&)=delete;
     HRESULT Initialize(ID3D11Device* device, HWND window,VideoCodec codec=VideoCodec::H264Main);
     static bool HdrWindow(HWND window) noexcept;
+    HANDLE PendingPresentation()const noexcept{return blocked_?latency_:nullptr;}
+    void PresentationReady()noexcept{permit_=true;blocked_=false;}
     HRESULT Render(const DecodedFrame& frame, const NrViewport& viewport, uint32_t fps);
 private:
     HRESULT Resize(uint32_t width, uint32_t height);
     HWND window_ = nullptr;
     HANDLE latency_=nullptr;
+    bool permit_=false,blocked_=false;
     VideoCodec codec_=VideoCodec::H264Main;
     std::chrono::steady_clock::time_point last_check_{};
     ComPtr<ID3D11Device> device_;
