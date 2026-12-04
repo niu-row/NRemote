@@ -15,11 +15,19 @@ using NRemote.Mac.App;
 bool withSuper=args.Contains("--super-screen");
 bool withScale=args.Contains("--system-scale")||withSuper;
 bool withMacInput=args.Contains("--mac-input-probe");
-bool withInput=args.Contains("--input-probe")||withMacInput;
+bool withLatency=args.Contains("--latency-probe");
+bool withInput=args.Contains("--input-probe")||withMacInput||withLatency;
 bool withControlLease=args.Contains("--control-lease");
 bool withCursorSample=args.Contains("--cursor-sample");
 bool withSeparateCursor=args.Contains("--separate-cursor");
 bool withVsyncComparison=args.Contains("--compare-vsync");
+if(withLatency&&(!withSuper||!withSeparateCursor||withMacInput||withControlLease||
+    withCursorSample||withVsyncComparison||args.Contains("--input-probe")||args.Contains("--hdr10")||args.Contains("--audio")))return 2;
+#if WINDOWS
+if(withLatency&&args.FirstOrDefault()!="--send")return 2;
+#else
+if(withLatency&&args.FirstOrDefault()!="--receive")return 2;
+#endif
 if(withVsyncComparison&&(!withSuper||!withControlLease||withInput))return 2;
 if(withSeparateCursor&&(!withSuper||!(withInput||withControlLease)||withCursorSample))return 2;
 if(withCursorSample&&(!withSuper||!withInput))return 2;
@@ -39,9 +47,9 @@ int BoundedOption(string name,int fallback,int min,int max)
         return -1;
     return value;
 }
-int resizeRounds=BoundedOption("--resize-rounds",1,0,8);
+int resizeRounds=BoundedOption("--resize-rounds",withLatency?0:1,0,8);
 int holdSeconds=BoundedOption("--hold-seconds",0,0,120);
-if(resizeRounds<0||holdSeconds<0||resizeRounds>1&&!withSuper||holdSeconds>0&&withInput)return 2;
+if(withLatency&&resizeRounds!=0||resizeRounds<0||holdSeconds<0||resizeRounds>1&&!withSuper||holdSeconds>0&&withInput)return 2;
 #if !WINDOWS
 if(withSuper&&args.FirstOrDefault()=="--send")return 2;
 #endif
@@ -80,12 +88,12 @@ if(helpers.Length!=0)return 2;
 #endif
 bool withAudio=args.Contains("--audio");
 var codec=args.Contains("--444")?VideoCodec.Hevc444:args.Contains("--hdr10")?VideoCodec.HevcHdr10:args.Contains("--hevc")?VideoCodec.HevcMain:VideoCodec.H264Main;
-args=args.Where(x=>x is not ("--audio" or "--hevc" or "--444" or "--hdr10" or "--system-scale" or "--super-screen" or "--input-probe" or "--mac-input-probe" or "--control-lease" or "--cursor-sample" or "--separate-cursor" or "--compare-vsync") && !x.StartsWith("--scale-helper=",StringComparison.Ordinal) && !x.StartsWith("--display-id=",StringComparison.Ordinal) && !x.StartsWith("--resize-rounds=",StringComparison.Ordinal) && !x.StartsWith("--hold-seconds=",StringComparison.Ordinal)).ToArray();
+args=args.Where(x=>x is not ("--audio" or "--hevc" or "--444" or "--hdr10" or "--system-scale" or "--super-screen" or "--input-probe" or "--mac-input-probe" or "--control-lease" or "--cursor-sample" or "--separate-cursor" or "--compare-vsync" or "--latency-probe") && !x.StartsWith("--scale-helper=",StringComparison.Ordinal) && !x.StartsWith("--display-id=",StringComparison.Ordinal) && !x.StartsWith("--resize-rounds=",StringComparison.Ordinal) && !x.StartsWith("--hold-seconds=",StringComparison.Ordinal)).ToArray();
 uint requestedFps=30;
 if (args.Length is < 3 or > 4 ||
     (args.Length==4 && (!uint.TryParse(args[3],out requestedFps) || requestedFps is < 1 or > 60)))
 {
-    Console.Error.WriteLine("Usage: NRemote.Media.Tests --send|--receive LOCAL_IPV4 PEER_IPV4 [FPS] [--audio] [--hevc|--444|--hdr10] [--system-scale|--super-screen] [--input-probe|--mac-input-probe|--control-lease] [--cursor-sample|--separate-cursor] [--compare-vsync] [--resize-rounds=0..8] [--hold-seconds=0..120] [--display-id=EXACT_ID] [--scale-helper=ABSOLUTE_APP_EXECUTABLE]");return 2;
+    Console.Error.WriteLine("Usage: NRemote.Media.Tests --send|--receive LOCAL_IPV4 PEER_IPV4 [FPS] [--audio] [--hevc|--444|--hdr10] [--system-scale|--super-screen] [--input-probe|--mac-input-probe|--control-lease] [--cursor-sample|--separate-cursor] [--compare-vsync] [--latency-probe] [--resize-rounds=0..8] [--hold-seconds=0..120] [--display-id=EXACT_ID] [--scale-helper=ABSOLUTE_APP_EXECUTABLE]");return 2;
 }
 var role=args[0];var localText=args[1];var remoteText=args[2];
 if (
@@ -263,7 +271,7 @@ async Task SendAsync(DeviceIdentity identity, TrustStore trust)
                     throw new IOException("Primary workspace failed to preserve physical modes/scales or make the virtual screen primary.");
                 Console.WriteLine($"PASS dedicated virtual output generation {offer.Generation}: {v.Source}, {v.Mode.Width}x{v.Mode.Height}, {v.DpiPercent}%. Virtual primary active; physical modes and DPI unchanged.");
             }
-            try{Verify(created.Offer);return new SuperProbeSession(created,Verify,withInput);}
+            try{Verify(created.Offer);return new SuperProbeSession(created,Verify,withInput,withLatency);}
             catch{await created.DisposeAsync();throw;}
         }
         return created;
@@ -401,7 +409,7 @@ async Task ReceiveAsync(DeviceIdentity identity, TrustStore trust)
         }
         var before = media.Stats();
         Console.WriteLine($"FIRST_PRESENT {startup.ElapsedMilliseconds} ms, received={before.Frames}, presented={before.Processed}");
-        if(withScale)
+        if(withScale&&!withLatency)
         {
             var current=offer.Display.Scales.Single(s=>SystemScaling.IsCurrent(offer.Display,s));
             // Select the nearest real alternative. On Quartz prefer retaining
@@ -555,6 +563,49 @@ async Task ReceiveAsync(DeviceIdentity identity, TrustStore trust)
         }
 #endif
         bool cursorMismatch=false;
+#if !WINDOWS
+        if(withLatency)
+        {
+            // Use only the dedicated virtual monitor and the exact marker
+            // window. The first fixed click establishes its exclusive focus.
+            var size=MacUi.VideoSize(window);
+            var transform=new ViewportTransform(frame,frame,size,offer.Display.X,offer.Display.Y,ViewScaleMode.Fit);
+            var raster=MediaViewport.Create(transform,frame,size);
+            media.SetViewport(raster);
+            var ready=Stopwatch.StartNew();
+            while(MacViewerProbe.Presented(window,raster)!=1)
+            {
+                if(ready.Elapsed>TimeSpan.FromSeconds(4))throw new IOException("Marker raster not presented.");
+                await Task.Delay(20,ct);
+            }
+            await session.SendInputAsync(InputProbeScript.Batch(0,offer.Display),ct);
+            var marker=transform.FrameToViewport(new PixelPoint(320,210));
+            var opened=MacViewerProbe.LatencyOpen(window,(int)Math.Round(marker.X),(int)Math.Round(marker.Y),out var observer);
+            if(opened!=0)throw new IOException($"Marker observer setup: {opened}.");
+            try
+            {
+                var samples=new List<double>(LatencyInputScript.Samples);
+                // Vary the trigger phase with respect to the capture/display
+                // clocks. Observe all changes, including slow samples.
+                for(int i=0;i<LatencyInputScript.Samples;++i)
+                {
+                    await Task.Delay(39+(i*17)%47,ct);
+                    var arm=MacViewerProbe.LatencyArm(observer,i%2);
+                    if(arm!=0)throw new IOException($"Marker observer arm: {arm} at {i}.");
+                    await session.QueueInputAsync(LatencyInputScript.Tap(),ct);
+                    var status=MacViewerProbe.LatencyWait(observer,out var elapsed);
+                    if(status!=0)throw new IOException($"Marker observation timed out: {status} at {i}.");
+                    samples.Add(elapsed);
+                }
+                var sorted=samples.Order().ToArray();
+                double P(double p)=>sorted[Math.Clamp((int)Math.Ceiling(p*sorted.Length)-1,0,sorted.Length-1)];
+                Console.WriteLine($"INPUT TO OBSERVED DISPLAY n={samples.Count}, min={sorted[0]:0.00}ms, median={P(.5):0.00}ms, mean={samples.Average():0.00}ms, p95={P(.95):0.00}ms, max={sorted[^1]:0.00}ms. Includes local ScreenCaptureKit observation delay; not physical photons.");
+                Console.WriteLine("MARKER SAMPLES "+string.Join(", ",samples.Select(x=>x.ToString("0.00",System.Globalization.CultureInfo.InvariantCulture))));
+            }
+            finally{MacViewerProbe.LatencyClose(observer);}
+        }
+        else
+#endif
         if(withInput)
         {
             // No arbitrary input. The source permits the same fixed script,
@@ -683,6 +734,18 @@ async Task ReceiveAsync(DeviceIdentity identity, TrustStore trust)
     }
 }
 
+internal static class LatencyInputScript
+{
+    public const int Samples=24;
+    public static InputBatch Tap()
+    {
+        var batch=new InputBatch();
+        batch.Events.Add(new InputEvent{Kind=InputKind.InputKey,Code=0x64,Down=true});
+        batch.Events.Add(new InputEvent{Kind=InputKind.InputKey,Code=0x64});
+        return batch;
+    }
+}
+
 internal static class InputProbeScript
 {
     public const int Count=6;
@@ -736,6 +799,14 @@ internal static class WindowsProbeDpi
 #if !WINDOWS
 internal static class MacViewerProbe
 {
+    [System.Runtime.InteropServices.DllImport("libNRemote.Mac.InputProbe.dylib",EntryPoint="nr_probe_latency_open")]
+    internal static extern int LatencyOpen(nint view,int x,int y,out nint observer);
+    [System.Runtime.InteropServices.DllImport("libNRemote.Mac.InputProbe.dylib",EntryPoint="nr_probe_latency_arm")]
+    internal static extern int LatencyArm(nint observer,int expected);
+    [System.Runtime.InteropServices.DllImport("libNRemote.Mac.InputProbe.dylib",EntryPoint="nr_probe_latency_wait")]
+    internal static extern int LatencyWait(nint observer,out double elapsed);
+    [System.Runtime.InteropServices.DllImport("libNRemote.Mac.InputProbe.dylib",EntryPoint="nr_probe_latency_close")]
+    internal static extern void LatencyClose(nint observer);
     [System.Runtime.InteropServices.DllImport("libNRemote.Mac.InputProbe.dylib",EntryPoint="nr_probe_viewer_layout")]
     internal static extern int Layout(nint view);
     [System.Runtime.InteropServices.DllImport("libNRemote.Mac.InputProbe.dylib",EntryPoint="nr_probe_viewer_presented")]

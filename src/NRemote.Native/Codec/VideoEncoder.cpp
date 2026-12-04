@@ -411,8 +411,14 @@ HRESULT VideoEncoder::ReadOutput(EncodedAccessUnit& packet) {
 HRESULT VideoEncoder::Poll(EncodedAccessUnit& packet) {
     packet = {};
     NR_TRY(PumpEvents());
-    if (!have_output_) return S_FALSE;
-    --have_output_;
-    return ReadOutput(packet);
+    while(have_output_){
+        --have_output_;
+        const auto hr=ReadOutput(packet);
+        if(hr!=S_FALSE)return hr;
+        // An empty/configuration-change event must not make already
+        // advertised output sleep until another notification arrives.
+        packet={};
+    }
+    return S_FALSE;
 }
 }

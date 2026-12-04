@@ -7,7 +7,7 @@ using NRemote.Protocol;
 // Acceptance only: every permitted event is a fixed scripted event aimed at
 // our own window on the independently leased virtual output. Never use the
 // user's applications as input targets.
-internal sealed class SuperProbeSession(IHostDesktopSession inner, Action<DesktopOffer> verify, bool inputProbe) : IHostDesktopSession
+internal sealed class SuperProbeSession(IHostDesktopSession inner, Action<DesktopOffer> verify, bool inputProbe, bool latencyProbe=false) : IHostDesktopSession
 {
     private InputProbeWindow? _window;
     private int _step;
@@ -24,11 +24,15 @@ internal sealed class SuperProbeSession(IHostDesktopSession inner, Action<Deskto
     }
     public void HandleInput(InputBatch batch)
     {
-        if(!inputProbe||_step>=InputProbeScript.Count||!Offer.VirtualDisplayUsed||!Offer.Display.ManagedVirtual||
-            !batch.Events.SequenceEqual(InputProbeScript.Batch(_step,Offer.Display).Events))
+        int count=latencyProbe?1+LatencyInputScript.Samples:InputProbeScript.Count;
+        if(!inputProbe||_step>=count||!Offer.VirtualDisplayUsed||!Offer.Display.ManagedVirtual)
             throw new InvalidOperationException("Unexpected input in the isolated verification session.");
-        _window??=new InputProbeWindow(Offer.Display);
-        _window.Send(_step,batch,inner.HandleInput);
+        var expected=latencyProbe&&_step>0?LatencyInputScript.Tap():InputProbeScript.Batch(_step,Offer.Display);
+        if(!batch.Events.SequenceEqual(expected.Events))
+            throw new InvalidOperationException("Unexpected event in the isolated verification session.");
+        _window??=new InputProbeWindow(Offer.Display,latencyProbe);
+        if(latencyProbe&&_step>0)_window.SendLatency(_step,batch,inner.HandleInput);
+        else _window.Send(_step,batch,inner.HandleInput);
         _step++;
     }
     public async ValueTask DisposeAsync()
@@ -42,11 +46,13 @@ internal sealed class SuperProbeSession(IHostDesktopSession inner, Action<Deskto
                     Console.WriteLine("HOST TIMING "+windows.Timing().SenderSummary);
             }
             finally { await inner.DisposeAsync(); }
-            if(inputProbe&&_step==InputProbeScript.Count)
+            if(inputProbe&&!latencyProbe&&_step==InputProbeScript.Count)
             {
                 _window!.VerifyReleased();
                 Console.WriteLine("PASS held remote F13 released by desktop stop; no pressed probe key remains.");
             }
+            if(latencyProbe&&_step==1+LatencyInputScript.Samples)
+                Console.WriteLine($"PASS {LatencyInputScript.Samples} real F13 taps restricted to the isolated marker window.");
         }
         finally{_window?.Dispose();}
     }
@@ -64,9 +70,12 @@ internal sealed class InputProbeWindow : IDisposable
     private readonly int _left,_top;
     private int _moves,_downs,_ups,_wheel,_keyDown,_keyUp;
     private readonly nint _hwnd;
+    private readonly bool _latency;
+    private bool _dark;
     private const int F13=0x7c;
-    public InputProbeWindow(Display display)
+    public InputProbeWindow(Display display,bool latency=false)
     {
+        _latency=latency;
         if(!display.ManagedVirtual||display.Current.Width<640||display.Current.Height<480)
             throw new InvalidOperationException("A dedicated virtual monitor is required for input verification.");
         _left=display.X+64;_top=display.Y+64;
@@ -94,10 +103,12 @@ internal sealed class InputProbeWindow : IDisposable
             if(hwnd==0)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             ShowWindow(hwnd,4); // SW_SHOWNOACTIVATE: a test click, not a forced focus steal.
             _ready.TrySetResult(hwnd);
+            nint[] handles=[_stop.WaitHandle.SafeWaitHandle.DangerousGetHandle()];
             while(!_stop.IsSet)
             {
                 while(PeekMessageW(out var m,0,0,0,1)){TranslateMessage(ref m);DispatchMessageW(ref m);}
-                _stop.Wait(3);
+                if(MsgWaitForMultipleObjectsEx(1,handles,uint.MaxValue,0x04ff,4)==uint.MaxValue)
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             }
         }
         catch(Exception ex){_ready.TrySetException(ex);}
@@ -111,7 +122,17 @@ internal sealed class InputProbeWindow : IDisposable
             case 0x201:Interlocked.Increment(ref _downs);break;
             case 0x202:Interlocked.Increment(ref _ups);break;
             case 0x20a:Interlocked.Add(ref _wheel,unchecked((short)(w>>16)));return 0;
-            case 0x100 when w==F13:Interlocked.Increment(ref _keyDown);return 0;
+            case 0x14 when _latency:
+                if(GetClientRect(hwnd,out var rect))FillRect((nint)w,in rect,GetStockObject(_dark?4:0));
+                return 1;
+            case 0x100 when w==F13:
+                Interlocked.Increment(ref _keyDown);
+                if(_latency&&((long)l&(1L<<30))==0)
+                {
+                    _dark=!_dark;
+                    InvalidateRect(hwnd,0,true);UpdateWindow(hwnd);
+                }
+                return 0;
             case 0x101 when w==F13:Interlocked.Increment(ref _keyUp);return 0;
         }
         return DefWindowProcW(hwnd,message,w,l);
@@ -160,6 +181,15 @@ internal sealed class InputProbeWindow : IDisposable
         }
         if(step==4)Console.WriteLine("PASS real remote mouse coordinates, click, wheel, F13 and release-all on isolated virtual display.");
     }
+    public void SendLatency(int step,InputBatch batch,Action<InputBatch> send)
+    {
+        Check(_latency&&SafeTarget()&&AtTarget()&&Focused()&&!OtherKeysDown()&&!Down(F13),
+            "Marker window lost exclusive input target; no input injected.");
+        Check(Volatile.Read(ref _keyDown)==step-1&&Volatile.Read(ref _keyUp)==step-1,"Unexpected marker input.");
+        send(batch);
+        WaitFor(()=>Volatile.Read(ref _keyDown)==step&&Volatile.Read(ref _keyUp)==step&&!Down(F13),
+            "Marker did not receive complete F13 tap.");
+    }
     public void RestoreCursor()
     {
         if(AtTarget()&&SafeTarget()&&!OtherKeysDown())SetCursorPos(_original.X,_original.Y);
@@ -168,6 +198,7 @@ internal sealed class InputProbeWindow : IDisposable
     public void Dispose(){_stop.Set();_thread.Join();_stop.Dispose();GC.KeepAlive(_proc);}
 
     [StructLayout(LayoutKind.Sequential)] private readonly struct Point(int x,int y){public readonly int X=x,Y=y;}
+    [StructLayout(LayoutKind.Sequential)] private struct Rect{public int Left,Top,Right,Bottom;}
     [StructLayout(LayoutKind.Sequential)] private struct LastInput{public uint Size,Time;}
     [StructLayout(LayoutKind.Sequential)] private struct Message{public nint Hwnd;public uint Id;public nuint W;public nint L;public uint Time;public Point Point;public uint Private;}
     [UnmanagedFunctionPointer(CallingConvention.Winapi)] private delegate nint WindowProc(nint hwnd,uint message,nuint w,nint l);
@@ -187,6 +218,12 @@ internal sealed class InputProbeWindow : IDisposable
     [DllImport("user32.dll")]private static extern bool IsWindow(nint hwnd);
     [DllImport("user32.dll")]private static extern bool DestroyWindow(nint hwnd);
     [DllImport("user32.dll")]private static extern nint DefWindowProcW(nint hwnd,uint msg,nuint w,nint l);
+    [DllImport("user32.dll",SetLastError=true)]private static extern uint MsgWaitForMultipleObjectsEx(uint count,nint[] handles,uint timeout,uint wakeMask,uint flags);
+    [DllImport("user32.dll")]private static extern bool GetClientRect(nint hwnd,out Rect rect);
+    [DllImport("user32.dll")]private static extern int FillRect(nint dc,in Rect rect,nint brush);
+    [DllImport("gdi32.dll")]private static extern nint GetStockObject(int index);
+    [DllImport("user32.dll")]private static extern bool InvalidateRect(nint hwnd,nint rect,bool erase);
+    [DllImport("user32.dll")]private static extern bool UpdateWindow(nint hwnd);
     [DllImport("user32.dll")]private static extern bool PeekMessageW(out Message msg,nint hwnd,uint min,uint max,uint remove);
     [DllImport("user32.dll")]private static extern bool TranslateMessage(ref Message msg);
     [DllImport("user32.dll")]private static extern nint DispatchMessageW(ref Message msg);
