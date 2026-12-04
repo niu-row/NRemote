@@ -28,6 +28,8 @@ internal static class SecureHandshake
                 TargetHost = "NRemote",
                 ClientCertificates = new X509CertificateCollection { identity.Certificate },
                 EnabledSslProtocols = Protocols,
+                // Every transport proves both certificate identities; continuation is application-scoped.
+                AllowTlsResume = false,
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck
             }, ct).ConfigureAwait(false);
             Check(ssl);
@@ -48,6 +50,8 @@ internal static class SecureHandshake
                 ServerCertificate = identity.Certificate,
                 ClientCertificateRequired = true,
                 EnabledSslProtocols = Protocols,
+                // Every transport proves both certificate identities; continuation is application-scoped.
+                AllowTlsResume = false,
                 CertificateRevocationCheckMode = X509RevocationMode.NoCheck
             }, ct).ConfigureAwait(false);
             Check(ssl);
