@@ -1,0 +1,34 @@
+name: Portable verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: Verify shared protocol and lifecycle
+        run: dotnet run --project tests/NRemote.Portable.Tests -c Release
+      - name: Verify native transport timing
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          probe="$(mktemp)"
+          trap 'rm -f "$probe"' EXIT
+          c++ -std=c++20 tests/NRemote.Media.Native.Tests/TransportTimingProbe.cpp -o "$probe"
+          "$probe"
